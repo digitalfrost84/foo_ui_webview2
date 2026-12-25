@@ -263,7 +263,9 @@ protected:
     void OnWebViewInitFailed() override;
     void OnWebViewReady() override;
     void OnNavigationCompleted(bool success) override;
+    void OnTopLevelNavigationStarting() override;
     void OnWindowReadySignal(const std::string& source) override;
+    void OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedKind, bool recovered) override;
     bool LoadFallbackFrontendPage() override;
 
 private:
@@ -400,8 +402,13 @@ private:
     bool startupRevealCommitted_ = false;
     bool startupRevealSettling_ = false;
     bool needsAuthoritativeChromeReapply_ = false;
+    bool webViewRebuildInProgress_ = false;
+    unsigned browserExitRebuildAttempts_ = 0;
+    unsigned long long browserExitRebuildWindowStartMs_ = 0;
     static constexpr UINT_PTR STARTUP_REVEAL_TIMER_ID = 2;
     static constexpr DWORD STARTUP_REVEAL_TIMEOUT_MS = 1500;
+    static constexpr UINT_PTR PROCESS_DEAD_REBUILD_TIMER_ID = 6;
+    static constexpr DWORD PROCESS_DEAD_REBUILD_DELAY_MS = 500;
     static constexpr UINT WM_DEFERRED_CHROME_REAPPLY = WM_APP + 0x53;
     static constexpr UINT WM_DEFERRED_SURFACE_CONVERGE = WM_APP + 0x54;
     

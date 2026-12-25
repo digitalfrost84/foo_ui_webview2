@@ -165,9 +165,25 @@ WebViewPanel* WebViewContext::GetPanelByHwnd(HWND hwnd) const {
 }
 
 void WebViewContext::BroadcastEvent(const std::string& event, const json& data) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    size_t targetCount = instances_.size();
-    if (targetCount == 0) {
+    if (!core_api::is_main_thread()) {
+        fb2k::inMainThread([event, data]() {
+            WebViewContext::GetInstance().BroadcastEvent(event, data);
+        });
+        return;
+    }
+
+    std::vector<HWND> targetHwnds;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (instances_.empty()) {
+            return;
+        }
+        targetHwnds.reserve(instances_.size());
+        for (const auto& [hwnd, info] : instances_) {
+            if (info.bridge) targetHwnds.push_back(hwnd);
+        }
+    }
+    if (targetHwnds.empty()) {
         return;
     }
 
@@ -178,42 +194,60 @@ void WebViewContext::BroadcastEvent(const std::string& event, const json& data) 
         FB2K_console_formatter()
             << "[EventFlow] broadcast #" << count
             << " event=" << event.c_str()
-            << " target_windows=" << (unsigned)targetCount
+            << " target_windows=" << (unsigned)targetHwnds.size()
             << " method=BroadcastEvent";
     }
 
-    for (const auto& [hwnd, info] : instances_) {
-        if (info.bridge) {
-            try {
-                info.bridge->EmitEvent(event, data);
-            } catch (const std::exception& e) {
-                FB2K_console_formatter()
-                    << "[foo_ui_webview2] BroadcastEvent exception: event="
-                    << event.c_str() << " what=" << e.what();
-            } catch (...) {
-                FB2K_console_formatter()
-                    << "[foo_ui_webview2] BroadcastEvent unknown exception: event="
-                    << event.c_str();
-            }
+    // Snapshot HWNDs rather than raw BridgeCore* and re-resolve under mutex_ on each iteration:
+    // outbound STA COM calls inside EmitEvent can pump pending messages and destroy another panel.
+    for (HWND hwnd : targetHwnds) {
+        BridgeCore* bridge = GetBridge(hwnd);
+        if (!bridge) continue;
+        try {
+            bridge->EmitEvent(event, data);
+        } catch (const std::exception& e) {
+            FB2K_console_formatter()
+                << "[foo_ui_webview2] BroadcastEvent exception: event="
+                << event.c_str() << " what=" << e.what();
+        } catch (...) {
+            FB2K_console_formatter()
+                << "[foo_ui_webview2] BroadcastEvent unknown exception: event="
+                << event.c_str();
         }
     }
 }
 
 void WebViewContext::BroadcastEventExcept(const std::string& event, const json& data, HWND excludeHwnd) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& [hwnd, info] : instances_) {
-        if (hwnd != excludeHwnd && info.bridge) {
-            try {
-                info.bridge->EmitEvent(event, data);
-            } catch (const std::exception& e) {
-                FB2K_console_formatter()
-                    << "[foo_ui_webview2] BroadcastEventExcept exception: event="
-                    << event.c_str() << " what=" << e.what();
-            } catch (...) {
-                FB2K_console_formatter()
-                    << "[foo_ui_webview2] BroadcastEventExcept unknown exception: event="
-                    << event.c_str();
+    if (!core_api::is_main_thread()) {
+        fb2k::inMainThread([event, data, excludeHwnd]() {
+            WebViewContext::GetInstance().BroadcastEventExcept(event, data, excludeHwnd);
+        });
+        return;
+    }
+
+    std::vector<HWND> targetHwnds;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        targetHwnds.reserve(instances_.size());
+        for (const auto& [hwnd, info] : instances_) {
+            if (hwnd != excludeHwnd && info.bridge) {
+                targetHwnds.push_back(hwnd);
             }
+        }
+    }
+    for (HWND hwnd : targetHwnds) {
+        BridgeCore* bridge = GetBridge(hwnd);
+        if (!bridge) continue;
+        try {
+            bridge->EmitEvent(event, data);
+        } catch (const std::exception& e) {
+            FB2K_console_formatter()
+                << "[foo_ui_webview2] BroadcastEventExcept exception: event="
+                << event.c_str() << " what=" << e.what();
+        } catch (...) {
+            FB2K_console_formatter()
+                << "[foo_ui_webview2] BroadcastEventExcept unknown exception: event="
+                << event.c_str();
         }
     }
 }
@@ -233,18 +267,22 @@ bool WebViewContext::HasVisibleInstance() const {
 }
 
 bool WebViewContext::SendEventTo(const std::string& windowId, const std::string& event, const json& data) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& [hwnd, info] : instances_) {
-        if (info.windowId == windowId && info.bridge) {
-            try {
-                info.bridge->EmitEvent(event, data);
-            } catch (...) {
-                return false;
-            }
-            return true;
-        }
+    if (!core_api::is_main_thread()) {
+        if (!GetBridgeByWindowId(windowId)) return false;
+        fb2k::inMainThread([windowId, event, data]() {
+            WebViewContext::GetInstance().SendEventTo(windowId, event, data);
+        });
+        return true;
     }
-    return false;
+
+    BridgeCore* targetBridge = GetBridgeByWindowId(windowId);
+    if (!targetBridge) return false;
+    try {
+        targetBridge->EmitEvent(event, data);
+    } catch (...) {
+        return false;
+    }
+    return true;
 }
 
 BridgeCore* WebViewContext::GetBridgeByWindowId(const std::string& windowId) const {

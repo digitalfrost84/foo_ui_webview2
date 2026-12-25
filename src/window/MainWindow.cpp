@@ -205,13 +205,14 @@ HWND MainWindow::Create(HWND parent) {
 }
 
 void MainWindow::Destroy() {
-    if (webView_) {
-        webView_.reset();
-    }
-    
+    // Let DestroyWindow -> WM_DESTROY -> OnDestroy -> DestroyWebView tear down and unregister
+    // webView_ in deterministic order so neither WebViewContext nor BridgeCore holds a dangling host.
     if (hwnd_ && IsWindow(hwnd_)) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
+    } else if (webView_) {
+        BridgeCore::GetInstance().SetWebView(nullptr);
+        DestroyWebView();
     }
 }
 
@@ -579,6 +580,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 // SetBgSuspend 内部会兜底 SetVisible(true)；完整 chrome/surface 收敛由
                 // 各恢复调用方既有的 RestoreSurfaceAfterHidden 后置调用完成。
                 SetBgSuspend(kBgSuspendTrayHidden, false, "window-shown");
+                if (!isMinimized_ && startupRevealCommitted_ &&
+                    (startupRevealSettling_ || chromePhase_ == MainChromePhase::Bootstrap || !chromeBackdropBroadcastReady_)) {
+                    FinalizeStartupRevealSettlement();
+                }
             }
             if (wParam != FALSE && !isMinimized_ &&
                 !startupRevealPending_ && startupRevealCommitted_ && !startupRevealSettling_) {
@@ -875,7 +880,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     sizeType = "maximized";
                     break;
                 default:
-                    isMaximized_ = false;
+                    // Hidden pre-reveal frame/DPI messages report SIZE_RESTORED before
+                    // ShowWindow(SW_SHOWMAXIMIZED) runs; preserve saved maximized intent until reveal.
+                    if (!(startupRevealPending_ && !startupRevealCommitted_ &&
+                          savedShowCmd_ == SW_SHOWMAXIMIZED && !IsWindowVisible(hwnd_))) {
+                        isMaximized_ = false;
+                    }
                     isMinimized_ = false;
                     sizeType = "restored";
                     break;
@@ -911,16 +921,13 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             // resume）+ chrome/surface 收敛，再按当前 reasons 重投影内存等级；DComp
             // 表面随后仍由 RESTORE_SURFACE_CONVERGE nudge 兜底强制重呈现，防空窗。
             if (wasMinimized) {
-                SetBgSuspend(kBgSuspendMinimized, false, "restore-from-minimize");
-                // "隐藏+最小化"的窗口被 SW_RESTORE / SC_RESTORE 一步恢复到可见时，系统
-                // 不发 WM_SHOWWINDOW(TRUE)（DefWindowProc 内部按 SW_SHOWNORMAL 显示，
-                // 该命令被文档明确排除在 WM_SHOWWINDOW 之外），WM_SHOWWINDOW 里的
-                // kTrayHidden 清除到不了，reasons 会一直挂着 0x8 让页面在可见状态下
-                // 继续被投影成 Low。托盘隐藏现在总是先最小化（见 HideWindowToTray），
-                // 这条已是常规路径，在此补清。窗口尚未真正可见时留给 WM_SHOWWINDOW。
                 if ((bgSuspendReasons_ & kBgSuspendTrayHidden) != 0 && IsWindowVisible(hwnd_)) {
                     SetBgSuspend(kBgSuspendTrayHidden, false, "restore-from-tray");
                 }
+                if (!isMinimized_ && !IsHiddenToTray() && startupRevealCommitted_) {
+                    FinalizeStartupRevealSettlement();
+                }
+                SetBgSuspend(kBgSuspendMinimized, false, "restore-from-minimize");
             }
 
             OnSize(LOWORD(lParam), HIWORD(lParam));
@@ -1037,8 +1044,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (hMon) {
                     MONITORINFO mi = { sizeof(MONITORINFO) };
                     if (GetMonitorInfo(hMon, &mi)) {
-                        int frameX = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-                        int frameY = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                        const UINT monitorDpi = static_cast<UINT>(
+                            dpi > 0 ? dpi : window_geometry::kBaselineDpi);
+                        int frameX = GetSystemMetricsForDpi(SM_CXSIZEFRAME, monitorDpi) +
+                                     GetSystemMetricsForDpi(SM_CXPADDEDBORDER, monitorDpi);
+                        int frameY = GetSystemMetricsForDpi(SM_CYSIZEFRAME, monitorDpi) +
+                                     GetSystemMetricsForDpi(SM_CXPADDEDBORDER, monitorDpi);
                         mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left - frameX;
                         mmi->ptMaxPosition.y = mi.rcWork.top  - mi.rcMonitor.top  - frameY;
                         mmi->ptMaxSize.x = (mi.rcWork.right  - mi.rcWork.left) + 2 * frameX;
@@ -1299,6 +1310,7 @@ void MainWindow::OnDestroy() {
     // 确保在任何退出方式下都保存窗口位置
     SaveWindowPosition();
     chromeBackdropBroadcastReady_ = false;
+    BridgeCore::GetInstance().SetWebView(nullptr);
     // 使用基类方法销毁 WebView
     DestroyWebView();
 }
@@ -1586,6 +1598,12 @@ void MainWindow::OnWebViewReady() {
     if (startupRevealCommitted_) {
         FinalizeStartupRevealSettlement();
     }
+
+    // Re-project active background suspension reasons (e.g. crash rebuild while minimized or locked)
+    // onto the newly created WebViewHost.
+    if (bgSuspendReasons_ != 0) {
+        SetBgSuspend(0, false, "webview-ready-reproject");
+    }
     
     LOG("MainWindow::OnWebViewReady completed");
 }
@@ -1689,6 +1707,7 @@ void MainWindow::OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedK
     // 恢复成功后才装载，此路径够不到它，故必须由这里主动发起整窗重建，否则
     // 空窗口会无限期存在（实测可持续 10 小时）。
     if (!recovered) {
+        BridgeCore::GetInstance().SetWebView(nullptr);
         ScheduleProcessDeadRebuild("browser-process-exited");
     }
 }
@@ -1866,14 +1885,14 @@ bool MainWindow::EnsureSurfaceConvergedAfterNativeFrame(const char* reason) {
 
 void MainWindow::FinalizeStartupRevealSettlement() {
     SyncStartupRevealProjection();
-    if (!startupRevealCommitted_ || isMinimized_) {
+    if (!startupRevealCommitted_ || isMinimized_ || IsHiddenToTray()) {
         return;
     }
 
     if (startupRevealSettling_) {
         startupPresentationCoordinator_.MarkRevealSettled();
         SyncStartupRevealProjection();
-    } else if (chromeBackdropBroadcastReady_) {
+    } else if (chromeBackdropBroadcastReady_ && chromePhase_ == MainChromePhase::SteadyState) {
         return;
     }
 
@@ -1984,8 +2003,9 @@ void MainWindow::TryCommitStartupReveal() {
     KillTimer(hwnd_, SHORT_REVEAL_TIMER_ID);
     KillTimer(hwnd_, STARTUP_REVEAL_TIMER_ID);
 
+    const bool stayHidden = !startupVisibilityHint_ || IsHiddenToTray();
     const bool canRefreshSurface = webView_ && webView_->IsReady();
-    startupSurfaceAuthorityPending_ = canRefreshSurface && !isMinimized_;
+    startupSurfaceAuthorityPending_ = canRefreshSurface && !isMinimized_ && !IsHiddenToTray();
     startupSurfaceCommitPending_ = startupSurfaceAuthorityPending_;
     pendingStartupSurfaceBounds_ = RECT{0, 0, 0, 0};
     hasPendingStartupSurfaceBounds_ = false;
@@ -1996,14 +2016,14 @@ void MainWindow::TryCommitStartupReveal() {
     // SetVisible(true) + Resize(finalBounds) 是第一笔真实的 surface transition。
     // 实测已证明：仅有 visibility delta 不够，
     // bounds 也必须是真实 transition（从 zero 到 final）。
-    if (canRefreshSurface) {
+    if (canRefreshSurface && !IsHiddenToTray()) {
         webView_->SetVisible(false);
         webView_->Resize(RECT{0, 0, 0, 0});
     }
 
     int showCmd = savedShowCmd_;
     if (isMinimized_) {
-        showCmd = SW_SHOWMINIMIZED;
+        showCmd = SW_SHOWMINNOACTIVE;
     } else if (isMaximized_) {
         showCmd = SW_SHOWMAXIMIZED;
     } else if (showCmd == SW_SHOWMAXIMIZED ||
@@ -2018,14 +2038,14 @@ void MainWindow::TryCommitStartupReveal() {
     // DWM 对隐藏窗口的 SYSTEMBACKDROP_TYPE 写入不会初始化合成管线，
     // 且 ShowWindow 后重写相同值被 DWM 视为 no-op。
     // 只 resolve state，供 ShowWindow 后立即使用。
-    if (!isMinimized_ && showCmd != SW_SHOWMINIMIZED) {
+    if (!isMinimized_ && !stayHidden) {
         ResolveBackdropPolicy();
     }
 
     // 设置延迟 backdrop 门控：阻止 ShowWindow 后所有同步 DWM 写入，
     // 直到 DEFERRED_BACKDROP_TIMER 触发（约 200ms 后）。
     // 这包括 FinalizeStartupRevealSettlement → ApplyResolvedChrome 的写入。
-    if (!isMinimized_ && showCmd != SW_SHOWMINIMIZED) {
+    if (!isMinimized_ && !stayHidden) {
         deferredBackdropPending_ = true;
     }
 
@@ -2033,7 +2053,7 @@ void MainWindow::TryCommitStartupReveal() {
     // DWM 对隐藏窗口设置的 SYSTEMBACKDROP_TYPE 不会初始化合成管线，
     // ShowWindow 后重设相同值被视为 no-op。必须先 reset 为 NONE，
     // 再写回正确值，迫使 DWM 看到真正的状态变更。
-    if (!isMinimized_ && showCmd != SW_SHOWMINIMIZED) {
+    if (!isMinimized_ && !stayHidden) {
         // 1. DWM SYSTEMBACKDROP_TYPE reset ? NONE
         int resetType = DWMSBT_NONE_V;
         S_DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE_V,
@@ -2055,15 +2075,12 @@ void MainWindow::TryCommitStartupReveal() {
             canRefreshSurface ? "webview-ready=true" : "webview-ready=false");
     }
 
-    // BackgroundService 协同：startupVisibilityHint_=false 时强制 SW_HIDE，
-    // 让窗口从 cold-start reveal 起全程不可见，避免外部 SW_SHOWMINNOACTIVE +
-    // 延迟隐藏序列与 reveal 流程争抢 ShowWindow 调用导致物理状态闪现。
-    // chrome / backdrop 等 DWM 状态已在前面 ResolveBackdropPolicy / EnableMicaEffect
-    // 中设置好，下次用户主动 Show 窗口时会立刻应用，不会丢失。
-    const int finalShowCmd = startupVisibilityHint_ ? showCmd : SW_HIDE;
+    // BackgroundService / 托盘隐藏协同：startupVisibilityHint_=false 或已隐藏到托盘时强制 SW_HIDE，
+    // 让窗口保持隐藏，避免 cold-start reveal 计时器将已收入托盘的窗口重新弹出到桌面。
+    const int finalShowCmd = stayHidden ? SW_HIDE : showCmd;
     std::string showExtra = std::string("showCmd=") + std::to_string(finalShowCmd) +
         " reason=" + revealReason +
-        " visibilityHint=" + (startupVisibilityHint_ ? "visible" : "hidden");
+        " visibilityHint=" + (stayHidden ? "hidden" : "visible");
     TraceWindowPhase("ShowWindow.before", nullptr, nullptr, nullptr, nullptr, showExtra.c_str());
 
     ShowWindow(hwnd_, finalShowCmd);
@@ -2206,14 +2223,14 @@ void MainWindow::TryCommitStartupReveal() {
         hasPendingStartupSurfaceBounds_ = false;
     }
 
-    if (!isMinimized_) {
+    if (!isMinimized_ && !IsHiddenToTray()) {
         FinalizeStartupRevealSettlement();
     }
 
     // startup-only deferred surface converge: first-present + settlement 已完成，
     // 投递到下一消息周期做一次 bounded nudge，模拟"用户手动 resize"的 DComp 收敛。
     // 门控条件：cold startup reveal + first-present 已提交 + 非最小化 + 仅一次
-    if (startupSurfaceFirstPresentCommitted_ && !isMinimized_ && hwnd_ && IsWindow(hwnd_)) {
+    if (startupSurfaceFirstPresentCommitted_ && !isMinimized_ && !stayHidden && hwnd_ && IsWindow(hwnd_)) {
         startupDeferredSurfaceConvergePending_ = true;
         PostMessage(hwnd_, WM_DEFERRED_SURFACE_CONVERGE, 0, 0);
         LOG("MainWindow: Scheduled startup-only deferred surface converge");
@@ -2222,7 +2239,7 @@ void MainWindow::TryCommitStartupReveal() {
     // 延迟首次 DWM backdrop 写入。使用 SetTimer 而非 PostMessage，
     // 确保 DWM 有足够时间完成窗口首次合成（PostMessage 仅延迟 ~16ms，
     // 常在同一 DWM 合成帧内执行）。200ms 约 12 帧(60Hz)，给 DWM 充分初始化时间。
-    if (!isMinimized_ && hwnd_ && IsWindow(hwnd_)) {
+    if (!isMinimized_ && !stayHidden && hwnd_ && IsWindow(hwnd_)) {
         needsAuthoritativeChromeReapply_ = true;
         SetTimer(hwnd_, DEFERRED_BACKDROP_TIMER_ID, DEFERRED_BACKDROP_DELAY_MS, nullptr);
         LOG("MainWindow: Scheduled deferred backdrop apply (",
@@ -2230,15 +2247,13 @@ void MainWindow::TryCommitStartupReveal() {
     } else {
         needsAuthoritativeChromeReapply_ = false;
     }
-    if (isMinimized_) {
-        startupPresentationCoordinator_.MarkRevealSettled();
-        SyncStartupRevealProjection();
-    }
+    // Keep startupRevealSettling_ pending while minimized or tray-hidden so the first visible
+    // restore settles SteadyState chrome styles and enables backdrop/window state broadcasts.
 
     // 对已隐藏的窗口 SW_HIDE 不发 WM_SHOWWINDOW，上方首帧提交又把页面设为可见，
     // 渲染输入窗会留在宿主矩形里吞鼠标，所以这里显式投影。WebView 尚未就绪时
     // 只记下原因，由 OnWebViewReady 补做
-    if (!startupVisibilityHint_) {
+    if (stayHidden) {
         SetBgSuspend(kBgSuspendTrayHidden, true, "startup-hidden");
     }
 

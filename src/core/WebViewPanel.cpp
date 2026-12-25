@@ -190,7 +190,7 @@ void WebViewPanel::DestroyWebView() {
     // 窗口句柄会被系统复用，授权不能留给以后拿到同一句柄的窗口
     PathSecurity::Instance().RevokeGrants(hwnd_);
     
-    if (hwnd_ && webViewReady_) {
+    if (hwnd_ && (webViewReady_ || webViewProcessDead_)) {
         WebViewContext::GetInstance().UnregisterInstance(hwnd_);
         // 页面随 WebView 一起消失，它打开的端口也关闭；先注销再清理，
         // port:disconnected 不再投给这个正在销毁的页面。它注册的全局热键与保留键一并注销，
@@ -732,15 +732,16 @@ void WebViewPanel::LoadFrontendPage() {
 }
 
 void WebViewPanel::HandleNavigationCompleted(bool success) {
+    // 被后来的导航取消不算失败：客户端重定向、模板切换或 location.reload() 取代旧导航时，
+    // 取消它的那次导航会自己报完成，此处直接忽略旧导航的取消回调，避免提前进入未样式化回退显示。
+    if (!success && webView_ && webView_->LastNavigationSuperseded()) {
+        return;
+    }
+
     // 开发服务器导航失败在此回退。回退成功后本函数会被再触发一次，由那一次
     // 决定启动可见性；回退连提交都失败才继续往下宣告导航结束。
-    // 被后来的导航取消不算连不上：页面自己跳转或换成内联页面时不能回退把它冲掉，
-    // 取消它的那次导航会自己报完成。
     if (!success && devServerNavPending_) {
         devServerNavPending_ = false;
-        if (webView_ && webView_->LastNavigationSuperseded()) {
-            return;
-        }
         LOG("Dev server navigation failed; falling back to local frontend");
         if (LoadFallbackFrontendPage()) {
             return;

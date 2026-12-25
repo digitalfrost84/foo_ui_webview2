@@ -92,14 +92,14 @@ json BuildPopupWindowCapabilities(const WindowShellSnapshot& snap) {
     };
 }
 
-json BuildMainWindowInfo(const MainWindow& mainWindow) {
+json BuildMainWindowInfo(const MainWindow& mainWindow, bool queryLiveTitle = true) {
     json backdropInfo = mainWindow.GetBackdropPolicyInfo();
     WindowShellSnapshot snap = mainWindow.GetShellSnapshot();
 
     return {
         {"windowId", "main"},
         {"isMain", true},
-        {"title", GetWindowTitleUtf8(mainWindow.GetHwnd(), "foobar2000")},
+        {"title", queryLiveTitle ? GetWindowTitleUtf8(mainWindow.GetHwnd(), "foobar2000") : std::string("foobar2000")},
         {"backdropPolicy", backdropInfo.value("backdropPolicy", json::object())},
         {"resolvedBackdropPolicy", backdropInfo.value("resolvedBackdropPolicy", json::object())},
         {"capabilities", BuildMainWindowCapabilities(snap.capabilities)},
@@ -108,7 +108,7 @@ json BuildMainWindowInfo(const MainWindow& mainWindow) {
     };
 }
 
-json BuildPopupWindowInfo(const std::string& windowId, const PopupWindow& popup) {
+json BuildPopupWindowInfo(const std::string& windowId, const PopupWindow& popup, bool queryLiveTitle = true) {
     const auto& createParams = popup.GetCreateParams();
     json behaviorInfo = popup.GetPopupBehaviorInfo();
     json backdropInfo = popup.GetBackdropPolicyInfo();
@@ -117,7 +117,7 @@ json BuildPopupWindowInfo(const std::string& windowId, const PopupWindow& popup)
     return {
         {"windowId", windowId},
         {"isMain", false},
-        {"title", GetWindowTitleUtf8(popup.GetHwnd(), createParams.title)},
+        {"title", queryLiveTitle ? GetWindowTitleUtf8(popup.GetHwnd(), createParams.title) : createParams.title},
         {"url", createParams.url},
         {"profile", popup.GetProfile()},
         {"behavior", behaviorInfo.value("behavior", json::object())},
@@ -402,23 +402,27 @@ void WindowManager::InitializeForPanel() {
 }
 
 void WindowManager::Shutdown() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    FB2K_console_formatter() << "[WindowManager] Shutdown: closing " 
-        << (unsigned)popups_.size() << " popups";
-    
-    // 直接销毁所有弹出窗口，跳过 beforeClose
-    for (auto& [id, popup] : popups_) {
+    decltype(popups_) popupsToDestroy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        FB2K_console_formatter() << "[WindowManager] Shutdown: closing "
+            << (unsigned)popups_.size() << " popups";
+        popupsToDestroy.swap(popups_);
+        mainWindow_ = nullptr;
+        initialized_ = false;
+    }
+
+    // Destroy Win32 popups and activation sink OUTSIDE mutex_ so synchronous WM_DESTROY
+    // / BroadcastEvent callbacks cannot self-deadlock on WindowManager::mutex_.
+    for (auto& [id, popup] : popupsToDestroy) {
         if (popup) {
             popup->Destroy();
         }
     }
-    popups_.clear();
-    // popup 已全部销毁，再销毁其 owner（activation sink），避免悬空 owner。
+    popupsToDestroy.clear();
+    ReleaseAllModalOwners();
     DestroyActivationSink();
     ClearActivationTargets();
-    mainWindow_ = nullptr;
-    initialized_ = false;
     
     console::printf("[WindowManager] Shutdown complete");
 }
@@ -430,33 +434,48 @@ std::string WindowManager::GenerateId() {
 }
 
 std::string WindowManager::CreatePopup(const PopupWindow::CreateParams& params) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // 数量限制检查
-    if (static_cast<int>(popups_.size()) >= MAX_POPUPS) {
-        console::printf("[WindowManager] CreatePopup failed: max popups reached (%d)", MAX_POPUPS);
-        return "";
+    std::string windowId;
+    HWND ownerHwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<int>(popups_.size()) >= MAX_POPUPS) {
+            console::printf("[WindowManager] CreatePopup failed: max popups reached (%d)", MAX_POPUPS);
+            return "";
+        }
+        if (!initialized_) {
+            console::printf("[WindowManager] CreatePopup failed: not initialized");
+            return "";
+        }
+        windowId = GenerateId();
+        ownerHwnd = mainWindow_ ? mainWindow_->GetHwnd() : nullptr;
     }
-    
-    if (!initialized_) {
-        console::printf("[WindowManager] CreatePopup failed: not initialized");
-        return "";
-    }
-    
-    std::string windowId = GenerateId();
+
+    // Create Win32 window OUTSIDE mutex_ because CreateWindowEx synchronously dispatches
+    // WM_NCCREATE / WM_CREATE / WM_ACTIVATE / WM_SIZE.
     auto popup = std::make_unique<PopupWindow>();
-    
-    HWND ownerHwnd = mainWindow_ ? mainWindow_->GetHwnd() : nullptr;
     HWND hwnd = popup->Create(params, windowId, ownerHwnd);
     if (!hwnd) {
         console::printf("[WindowManager] CreatePopup failed: window creation failed");
         return "";
     }
-    
-    popups_[windowId] = std::move(popup);
+
+    size_t total = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_ || static_cast<int>(popups_.size()) >= MAX_POPUPS) {
+            total = static_cast<size_t>(-1);
+        } else {
+            popups_[windowId] = std::move(popup);
+            total = popups_.size();
+        }
+    }
+    if (total == static_cast<size_t>(-1)) {
+        popup->Destroy();
+        return "";
+    }
     
     FB2K_console_formatter() << "[WindowManager] Created popup: " 
-        << windowId.c_str() << ", total=" << (unsigned)popups_.size();
+        << windowId.c_str() << ", total=" << (unsigned)total;
     
     return windowId;
 }
@@ -560,11 +579,15 @@ void WindowManager::OpenChildWindow(const ChildWindowOpen& open, ICoreWebView2Ne
         cp.y = ownerRect.top + (ownerRect.bottom - ownerRect.top - cp.height) / 2;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (static_cast<int>(popups_.size()) >= MAX_POPUPS) {
-        console::printf("[WindowManager] OpenChildWindow failed: max popups reached (%d)", MAX_POPUPS);
-        args->put_Handled(TRUE);
-        return;
+    std::string windowId;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<int>(popups_.size()) >= MAX_POPUPS) {
+            console::printf("[WindowManager] OpenChildWindow failed: max popups reached (%d)", MAX_POPUPS);
+            args->put_Handled(TRUE);
+            return;
+        }
+        windowId = GenerateId();
     }
 
     wil::com_ptr<ICoreWebView2Deferral> deferral;
@@ -573,7 +596,8 @@ void WindowManager::OpenChildWindow(const ChildWindowOpen& open, ICoreWebView2Ne
         return;
     }
 
-    std::string windowId = GenerateId();
+    // Create the Win32 window OUTSIDE mutex_ (same as CreatePopup): CreateWindowEx synchronously
+    // dispatches WM_NCCREATE / WM_CREATE / WM_ACTIVATE / WM_SIZE, which may re-enter WindowManager.
     auto popup = std::make_unique<PopupWindow>();
     popup->SetPendingNewWindow(args, deferral);
     if (!popup->Create(cp, windowId, owner)) {
@@ -582,9 +606,25 @@ void WindowManager::OpenChildWindow(const ChildWindowOpen& open, ICoreWebView2Ne
         deferral->Complete();
         return;
     }
-    popups_[windowId] = std::move(popup);
+
+    size_t total = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_ || static_cast<int>(popups_.size()) >= MAX_POPUPS) {
+            total = static_cast<size_t>(-1);
+        } else {
+            popups_[windowId] = std::move(popup);
+            total = popups_.size();
+        }
+    }
+    if (total == static_cast<size_t>(-1)) {
+        // Lost a race with Shutdown/UnregisterPanel or the popup cap: destroying the window
+        // abandons the pending new-window request and releases any modal owner.
+        popup->Destroy();
+        return;
+    }
     FB2K_console_formatter() << "[WindowManager] Created child window: " << windowId.c_str()
-                             << ", total=" << (unsigned)popups_.size();
+                             << ", total=" << (unsigned)total;
 }
 
 void WindowManager::AcquireModalOwner(HWND owner) {
@@ -602,15 +642,31 @@ void WindowManager::ReleaseModalOwner(HWND owner) {
     if (IsWindow(owner)) EnableWindow(owner, TRUE);
 }
 
-void WindowManager::RemovePopup(const std::string& windowId) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    auto it = popups_.find(windowId);
-    if (it != popups_.end()) {
-        popups_.erase(it);
-        FB2K_console_formatter() << "[WindowManager] Removed popup: " 
-            << windowId.c_str() << ", remaining=" << (unsigned)popups_.size();
+void WindowManager::ReleaseAllModalOwners() {
+    // UI thread only and never under mutex_: EnableWindow synchronously enters the owner's WndProc.
+    decltype(modalOwnerCounts_) remaining;
+    remaining.swap(modalOwnerCounts_);
+    for (const auto& [owner, count] : remaining) {
+        (void)count;
+        if (owner && IsWindow(owner)) EnableWindow(owner, TRUE);
     }
+}
+
+std::unique_ptr<PopupWindow> WindowManager::DetachPopup(const std::string& windowId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = popups_.find(windowId);
+    if (it == popups_.end()) {
+        return nullptr;
+    }
+    auto detached = std::move(it->second);
+    popups_.erase(it);
+    FB2K_console_formatter() << "[WindowManager] Removed popup: "
+        << windowId.c_str() << ", remaining=" << (unsigned)popups_.size();
+    return detached;
+}
+
+void WindowManager::RemovePopup(const std::string& windowId) {
+    (void)DetachPopup(windowId);
 }
 
 PopupWindow* WindowManager::GetPopup(const std::string& windowId) {
@@ -638,22 +694,40 @@ std::vector<std::string> WindowManager::GetAllWindowIds() const {
 }
 
 json WindowManager::GetAllWindowsInfo() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
+    struct PendingTitleQuery {
+        size_t index = 0;
+        HWND hwnd = nullptr;
+        std::string fallback;
+    };
+
     json windows = json::array();
-    
-    // 主窗口
-    if (mainWindow_ && mainWindow_->GetHwnd()) {
-        windows.push_back(BuildMainWindowInfo(*mainWindow_));
+    std::vector<PendingTitleQuery> titleQueries;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        // 主窗口
+        if (mainWindow_ && mainWindow_->GetHwnd() && IsWindow(mainWindow_->GetHwnd())) {
+            titleQueries.push_back({windows.size(), mainWindow_->GetHwnd(), "foobar2000"});
+            windows.push_back(BuildMainWindowInfo(*mainWindow_, /*queryLiveTitle=*/false));
+        }
+
+        // 弹出窗口
+        for (const auto& [id, popup] : popups_) {
+            if (!popup || !popup->GetHwnd() || !IsWindow(popup->GetHwnd())) continue;
+            titleQueries.push_back({windows.size(), popup->GetHwnd(), popup->GetCreateParams().title});
+            windows.push_back(BuildPopupWindowInfo(id, *popup, /*queryLiveTitle=*/false));
+        }
     }
-    
-    // 弹出窗口
-    for (const auto& [id, popup] : popups_) {
-        if (!popup) continue;
-        
-        windows.push_back(BuildPopupWindowInfo(id, *popup));
+
+    // Query GetWindowTextW OUTSIDE mutex_ (only on the main UI thread to avoid cross-thread WM_GETTEXT SendMessage).
+    if (core_api::is_main_thread()) {
+        for (const auto& q : titleQueries) {
+            if (q.hwnd && IsWindow(q.hwnd)) {
+                windows[q.index]["title"] = GetWindowTitleUtf8(q.hwnd, q.fallback);
+            }
+        }
     }
-    
+
     return windows;
 }
 
@@ -700,24 +774,33 @@ void WindowManager::RegisterPanel() {
 }
 
 void WindowManager::UnregisterPanel() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (activePanelCount_ <= 0) {
-        FB2K_console_formatter() << "[WindowManager] UnregisterPanel called but count already 0, ignoring";
-        return;
+    decltype(popups_) popupsToDestroy;
+    bool allGone = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (activePanelCount_ <= 0) {
+            FB2K_console_formatter() << "[WindowManager] UnregisterPanel called but count already 0, ignoring";
+            return;
+        }
+        --activePanelCount_;
+        FB2K_console_formatter() << "[WindowManager] Panel unregistered, count=" << activePanelCount_;
+
+        if (activePanelCount_ == 0 && !mainWindow_) {
+            popupsToDestroy.swap(popups_);
+            initialized_ = false;
+            activePanelCount_ = 0;
+            allGone = true;
+        }
     }
-    --activePanelCount_;
-    FB2K_console_formatter() << "[WindowManager] Panel unregistered, count=" << activePanelCount_;
-    
-    if (activePanelCount_ == 0 && !mainWindow_) {
-        // 面板模式下最后一个面板销毁 → 清理所有 popup
-        // 注意: 不要在这里调用 Shutdown()（会死锁，已持有 mutex_）
-        for (auto& [id, popup] : popups_) {
+    if (allGone) {
+        // Destroy popups and activation sink OUTSIDE mutex_ (also prevents activation sink leak).
+        for (auto& [id, popup] : popupsToDestroy) {
             if (popup) popup->Destroy();
         }
-        popups_.clear();
-        initialized_ = false;
+        popupsToDestroy.clear();
+        ReleaseAllModalOwners();
+        DestroyActivationSink();
         ClearActivationTargets();
-        activePanelCount_ = 0;
         FB2K_console_formatter() << "[WindowManager] All panels gone, cleaned up";
     }
 }

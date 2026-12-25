@@ -210,6 +210,7 @@ private:
     static bool classRegistered_;
     
     // ========== 标题栏状态 ==========
+    int titlebarHeightDip_ = DEFAULT_TITLEBAR_HEIGHT;
     int titlebarHeight_ = DEFAULT_TITLEBAR_HEIGHT;
     int resizeBorderWidth_ = 8;  // 边框调整大小区域
     int captionButtonWidth_ = 46; // 单个系统按钮宽度

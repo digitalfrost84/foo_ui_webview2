@@ -124,33 +124,35 @@ void WebViewEnvironment::Preheat() {
 }
 
 void WebViewEnvironment::GetEnvironment(const EnvironmentCallback& callback) {
-    ICoreWebView2Environment* envToReturn = nullptr;
+    wil::com_ptr<ICoreWebView2Environment> envToReturn;
     bool shouldStartCreating = false;
+    bool isShutDown = false;
     
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        
-        if (ready_ && environment_) {
-            // Environment is ready, will call callback outside lock
-            envToReturn = environment_.get();
+        if (shutdown_) {
+            isShutDown = true;
+        } else if (ready_ && environment_) {
+            // Keep AddRef alive outside lock so concurrent replacement cannot release the raw pointer.
+            envToReturn = environment_;
         } else {
-            // Add to pending callbacks
             if (callback) {
                 pendingCallbacks_.push_back(callback);
             }
-            
-            // Start creating if not already
             if (!creating_) {
-                creating_ = true;  // Set flag while holding lock
+                creating_ = true;
                 shouldStartCreating = true;
             }
         }
     }
-    // Lock released here - important to avoid deadlock if callback is synchronous
     
-    // Call callback outside lock to avoid deadlock
+    if (isShutDown) {
+        if (callback) callback(nullptr);
+        return;
+    }
+
     if (envToReturn && callback) {
-        callback(envToReturn);
+        callback(envToReturn.get());
         return;
     }
     
@@ -287,15 +289,21 @@ void WebViewEnvironment::CreateEnvironmentInternal() {
 
     envOptions->put_AdditionalBrowserArguments(browserArgs.c_str());
     
+    uint64_t myGeneration = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        myGeneration = generation_;
+    }
+
     // Create environment
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr,                    // Browser executable path
         userDataPath.c_str(),       // User data directory
         envOptions.Get(),           // Environment options
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+            [this, myGeneration](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
                 std::vector<EnvironmentCallback> callbacksToInvoke;
-                ICoreWebView2Environment* envToReturn = nullptr;
+                wil::com_ptr<ICoreWebView2Environment> envToReturn;
                 bool failed = false;
 
                 std::string effectiveUserDataPath;
@@ -306,15 +314,28 @@ void WebViewEnvironment::CreateEnvironmentInternal() {
                     effectiveUserDataPath = pfc::stringcvt::string_utf8_from_wide(folder.get()).get_ptr();
                 }
                 
+                bool restartCreation = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    
-                    if (FAILED(result) || !env) {
+                    if (shutdown_) {
+                        callbacksToInvoke = std::move(pendingCallbacks_);
+                        pendingCallbacks_.clear();
+                        creating_ = false;
+                        failed = true;
+                    } else if (myGeneration != generation_) {
+                        // Invalidate() superseded this creation while in flight:
+                        // preserve post-invalidation waiters and restart for the current generation.
+                        if (!pendingCallbacks_.empty()) {
+                            creating_ = true;
+                            restartCreation = true;
+                        } else {
+                            creating_ = false;
+                        }
+                    } else if (FAILED(result) || !env) {
                         FB2K_console_formatter() << "[WebView2 UI] Failed to create environment, HRESULT: 0x"
                                                  << pfc::format_hex((uint32_t)result);
                         lastCreation_.failedStage = "environment";
                         lastCreation_.hr = FAILED(result) ? result : E_FAIL;
-                        // 提取等待者，在锁外以 nullptr 回调
                         callbacksToInvoke = std::move(pendingCallbacks_);
                         pendingCallbacks_.clear();
                         creating_ = false;
@@ -324,28 +345,34 @@ void WebViewEnvironment::CreateEnvironmentInternal() {
                         lastCreation_.effectiveUserDataPath = std::move(effectiveUserDataPath);
                         ready_ = true;
                         creating_ = false;
-                        envToReturn = environment_.get();
+                        envToReturn = environment_;
                         
-                        // Move callbacks to local vector to call outside lock
                         callbacksToInvoke = std::move(pendingCallbacks_);
                         pendingCallbacks_.clear();
                     }
                 }
                 
+                if (restartCreation) {
+                    CreateEnvironmentInternal();
+                    return S_OK;
+                }
+
                 if (failed) {
-                    // 通知所有等待者环境创建失败
                     for (auto& cb : callbacksToInvoke) {
                         if (cb) cb(nullptr);
                     }
                     return result;
                 }
+
+                if (!envToReturn) {
+                    return S_OK;
+                }
                 
                 console::print("[WebView2 UI] WebView2 environment preheated successfully");
                 
-                // Call all pending callbacks outside lock to avoid deadlock
                 for (auto& cb : callbacksToInvoke) {
                     if (cb) {
-                        cb(envToReturn);
+                        cb(envToReturn.get());
                     }
                 }
                 
@@ -390,14 +417,11 @@ void WebViewEnvironment::DrainPendingCallbacksOnFailure() {
 void WebViewEnvironment::Invalidate(const char* reason) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    if (!ready_) {
-        // 已经不处于就绪态（未创建过 / 已作废 / 正在创建），无需重复处理。
+    // Bump generation even when creating_ is true so a stale in-flight creation cannot commit.
+    ++generation_;
+    if (!ready_ && !creating_) {
         return;
     }
-    
-    // 只清就绪标记。旧 environment_ COM 引用不主动释放：WebView2 运行时在
-    // 浏览器进程退出后仍可能有异步清理回调访问它（理由同 Shutdown）。
-    // 下一次 GetEnvironment 会走创建分支，成功后 environment_ = env 自然替换。
     ready_ = false;
     
     FB2K_console_formatter()
@@ -406,20 +430,23 @@ void WebViewEnvironment::Invalidate(const char* reason) {
 }
 
 void WebViewEnvironment::Shutdown() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // 不再主动释放 environment_ COM 引用。
-    // controller_->Close() 是异步操作，WebView2 运行时在关闭后仍有后台清理任务。
-    // 若在此处释放最后一个 ICoreWebView2Environment 引用，运行时的异步回调会
-    // 访问已销毁对象，导致未捕获异常 → std::terminate → abort。
-    // 让 COM 运行时在进程退出时自然回收。
-    if (environment_) {
-        console::print("[WebView2 UI] WebView2 environment marked for natural release");
+    std::vector<EnvironmentCallback> pendingToNotify;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (environment_) {
+            console::print("[WebView2 UI] WebView2 environment marked for natural release");
+        }
+        shutdown_ = true;
+        ++generation_;
+        ready_ = false;
+        creating_ = false;
+        pendingToNotify = std::move(pendingCallbacks_);
+        pendingCallbacks_.clear();
     }
-    
-    ready_ = false;
-    creating_ = false;
-    pendingCallbacks_.clear();
+    // Notify any waiting callers with nullptr outside the lock so no init callback hangs forever.
+    for (auto& cb : pendingToNotify) {
+        if (cb) cb(nullptr);
+    }
     
     console::print("[WebView2 UI] WebView2 environment shutdown complete");
 }

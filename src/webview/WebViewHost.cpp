@@ -137,7 +137,7 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
     if (useDComp && dcompDevice_ && SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env3)))) {
         LOG("Using Visual Hosting mode (CompositionController)");
         
-        env3->CreateCoreWebView2CompositionController(
+        HRESULT createHr = env3->CreateCoreWebView2CompositionController(
             parentHwnd_,
             Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>(
                 [this, state = suspendState_, callback](HRESULT result, ICoreWebView2CompositionController* compositionController) -> HRESULT {
@@ -163,9 +163,14 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
                     }
                     
                     SyncRasterizationScale();
-                    window_behavior_trace::Com(parentHwnd_, "controller.put_IsVisible", 1);
-                    controller_->put_IsVisible(TRUE);
-                    controller_->get_CoreWebView2(&webview_);
+                    HRESULT wvHr = controller_->get_CoreWebView2(&webview_);
+                    if (FAILED(wvHr) || !webview_) {
+                        RecordInitFailure("controller.get_webview.failed", "controller-composition",
+                            FAILED(wvHr) ? wvHr : E_FAIL);
+                        LOG("Failed to acquire CoreWebView2 from CompositionController");
+                        if (callback) callback(false);
+                        return FAILED(wvHr) ? wvHr : E_FAIL;
+                    }
                     fb2k_dnd::InvalidateResolveDocument(parentHwnd_, *this);
                     artworkLifecycle_.OnControllerCreated();
                     if (!artworkWorkerQueue_) {
@@ -176,6 +181,11 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
                             artworkLifecycle_.NavigationGeneration(),
                             artworkLifecycle_.HostGeneration());
                     }
+
+                    // Configure bounds and transparent background before exposing or committing visual.
+                    SetupWebView();
+                    window_behavior_trace::Com(parentHwnd_, "controller.put_IsVisible", 1);
+                    controller_->put_IsVisible(TRUE);
                     if (dcompWebViewVisual_) {
                         window_behavior_trace::Com(parentHwnd_, "composition.put_RootVisualTarget");
                         hr = compositionController_->put_RootVisualTarget(dcompWebViewVisual_.get());
@@ -189,7 +199,6 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
                     // Setup cursor handling
                     SetupCursorHandling();
                     
-                    SetupWebView();
                     SetupSettings();
                     ApplyDefaultZoomPreference();
                     SetupCustomProtocol();
@@ -210,12 +219,17 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
                 }
             ).Get()
         );
+        if (FAILED(createHr)) {
+            RecordInitFailure("controller.create.sync_failed", "controller-composition", createHr);
+            LOG("CreateCoreWebView2CompositionController failed synchronously, HRESULT: ", pfc::format_hex((uint32_t)createHr));
+            if (callback) callback(false);
+        }
         return;
     }
     
     // Fallback: Use standard Controller mode
     LOG("Using standard Controller mode");
-    env->CreateCoreWebView2Controller(
+    HRESULT createHr = env->CreateCoreWebView2Controller(
         parentHwnd_,
         Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
             [this, state = suspendState_, callback](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
@@ -231,9 +245,14 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
                 
                 controller_ = controller;
                 SyncRasterizationScale();
-                window_behavior_trace::Com(parentHwnd_, "controller.put_IsVisible", 1);
-                controller_->put_IsVisible(TRUE);
-                controller->get_CoreWebView2(&webview_);
+                HRESULT wvHr = controller->get_CoreWebView2(&webview_);
+                if (FAILED(wvHr) || !webview_) {
+                    RecordInitFailure("controller.get_webview.failed", "controller-standard",
+                        FAILED(wvHr) ? wvHr : E_FAIL);
+                    LOG("Failed to acquire CoreWebView2 from standard controller");
+                    if (callback) callback(false);
+                    return FAILED(wvHr) ? wvHr : E_FAIL;
+                }
                 fb2k_dnd::InvalidateResolveDocument(parentHwnd_, *this);
                 artworkLifecycle_.OnControllerCreated();
                 if (!artworkWorkerQueue_) {
@@ -245,7 +264,10 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
                         artworkLifecycle_.HostGeneration());
                 }
 
+                // Configure bounds and transparent background before exposing child controller HWND.
                 SetupWebView();
+                window_behavior_trace::Com(parentHwnd_, "controller.put_IsVisible", 1);
+                controller_->put_IsVisible(TRUE);
                 SetupSettings();
                 ApplyDefaultZoomPreference();
                 SetupCustomProtocol();
@@ -266,6 +288,11 @@ void WebViewHost::CreateControllerWithEnvironment(ICoreWebView2Environment* env,
             }
         ).Get()
     );
+    if (FAILED(createHr)) {
+        RecordInitFailure("controller.create.sync_failed", "controller-standard", createHr);
+        LOG("CreateCoreWebView2Controller failed synchronously, HRESULT: ", pfc::format_hex((uint32_t)createHr));
+        if (callback) callback(false);
+    }
 }
 
 void WebViewHost::SetMessageHandler(MessageHandler handler) {

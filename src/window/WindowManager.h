@@ -34,6 +34,7 @@ public:
     
     // 从管理器中移除弹出窗口（由 PopupWindow::OnDestroy 调用）
     void RemovePopup(const std::string& windowId);
+    std::unique_ptr<PopupWindow> DetachPopup(const std::string& windowId);
 
     // ========== 子窗口（window/ChildWindowRequest.h） ==========
 
@@ -52,6 +53,8 @@ public:
     // 只在 UI 线程调用，不持 mutex_：EnableWindow 会同步进入归属窗口的窗口过程
     void AcquireModalOwner(HWND owner);
     void ReleaseModalOwner(HWND owner);
+    // Re-enables every owner still counted after all popups were destroyed (shutdown paths).
+    void ReleaseAllModalOwners();
     
     // ========== 自定义跨窗口消息 ==========
     

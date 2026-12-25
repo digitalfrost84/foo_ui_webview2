@@ -96,6 +96,19 @@ constexpr BrowserRebuildDecision DecideBrowserExitRebuild(
     return BrowserRebuildDecision{false, true, attempts, windowStartMs};
 }
 
+// Render-process reload throttling (circuit breaker against infinite crash -> Reload loops).
+constexpr unsigned kRenderReloadAttemptLimit = 3;
+constexpr unsigned long long kRenderReloadWindowMs = 60000;  // 1 minute
+
+constexpr BrowserRebuildDecision DecideRenderReload(
+    unsigned attempts,
+    unsigned long long windowStartMs,
+    unsigned long long nowMs,
+    unsigned limit = kRenderReloadAttemptLimit,
+    unsigned long long windowMs = kRenderReloadWindowMs) {
+    return DecideBrowserExitRebuild(attempts, windowStartMs, nowMs, false, limit, windowMs);
+}
+
 // reloadSucceeded 仅在 Render 类有意义（其他分类不会发起 Reload）。
 constexpr Disposition Decide(FailureClass failure, bool reloadSucceeded) {
     switch (failure) {

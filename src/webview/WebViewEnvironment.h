@@ -43,7 +43,10 @@ public:
     void GetEnvironment(const EnvironmentCallback& callback);
     
     // 环境是否已就绪
-    bool IsReady() const { return ready_; }
+    bool IsReady() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ready_;
+    }
     
     // WebView2 用户数据目录，不存在时创建：便携版是 <profile>\foo_ui_webview2，
     // 安装版是 %LOCALAPPDATA%\foobar2000\foo_ui_webview2。都取不到时为空串，
@@ -81,8 +84,10 @@ private:
     wil::com_ptr<ICoreWebView2Environment> environment_;
     mutable std::mutex mutex_;
     CreationInfo lastCreation_;
+    uint64_t generation_ = 0;
     bool ready_ = false;
     bool creating_ = false;
+    bool shutdown_ = false;
     
     // 等待环境就绪的回调队列
     std::vector<EnvironmentCallback> pendingCallbacks_;

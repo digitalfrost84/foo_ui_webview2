@@ -14,6 +14,7 @@
 #include <ctime>       // 崩溃日志时间戳
 #include <iomanip>     // 生命周期日志 UTC 时间戳
 #include <mutex>       // 生命周期日志跨回调串行写盘
+#include <sstream>
 
 using namespace Microsoft::WRL;
 
@@ -220,11 +221,24 @@ std::string WebViewHost::DescribeInitContext(HWND hwnd, char separator) {
 // ==========================================================================
 void WebViewHost::WriteCrashLog(const std::string& line) {
     try {
-        // profile 目录（与 ConsoleApi 的 webview_ui.log 同目录，但独立文件）。
-        // 必须走 core_api::get_profile_path()：字面量 "profile://" 不是可解析的
-        // 路径，g_get_display_path 会抛异常并被下方 catch 静默吞掉，导致崩溃日志
-        // 全部丢失。
+        static std::mutex crashLogMutex;
+        std::lock_guard<std::mutex> lock(crashLogMutex);
+
         std::wstring widePath = GetProfileLogPath(L"webview_crash.log");
+
+        // Cap crash log at 4 MiB with single backup rotation (matching WriteProfileLog).
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        if (GetFileAttributesExW(widePath.c_str(), GetFileExInfoStandard, &attributes)) {
+            const unsigned long long size =
+                (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) |
+                attributes.nFileSizeLow;
+            if (size >= kLifecycleLogMaxBytes) {
+                const std::wstring rotated = widePath + L".1";
+                DeleteFileW(rotated.c_str());
+                MoveFileExW(widePath.c_str(), rotated.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            }
+        }
 
         // 时间戳前缀
         std::time_t now = std::time(nullptr);
@@ -236,6 +250,7 @@ void WebViewHost::WriteCrashLog(const std::string& line) {
         std::ofstream file(widePath, std::ios::app);
         if (file.is_open()) {
             file << "[" << ts << "] " << line << "\n";
+            file.flush();
         }
     } catch (...) {
         // 崩溃日志写入失败不得影响恢复流程
@@ -284,8 +299,9 @@ HRESULT WebViewHost::ProbePageHealth(const PageHealthCallback& callback) {
                             value.find(L"\"readyState\":\"complete\"") != std::wstring::npos ||
                             value.find(L"\"readyState\":\"interactive\"") != std::wstring::npos ||
                             value.find(L"\"readyState\":\"loading\"") != std::wstring::npos;
+                        // Inline onboarding/test pages loaded via NavigateToString report href "about:blank"
+                        // while having a live documentElement and injected window.fb2k bridge.
                         hasRealLocation =
-                            value.find(L"\"href\":\"about:blank\"") == std::wstring::npos &&
                             value.find(L"\"href\":\"\"") == std::wstring::npos;
                         hasDocumentElement =
                             value.find(L"\"hasDocumentElement\":true") != std::wstring::npos;

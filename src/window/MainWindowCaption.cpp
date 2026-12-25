@@ -5,6 +5,9 @@
 #include "webview/WebViewHost.h"
 #include "api/EventEmit.h"
 #include "api/generated/WindowSchema.h"
+#include <iomanip>
+#include <locale>
+#include <sstream>
 
 // ============================================
 // 客户区扩展到标题栏 - 核心实现
@@ -51,13 +54,19 @@ void MainWindow::OnDpiChanged(WPARAM wParam, LPARAM lParam) {
         dpiChanged.captionButtonsWidth = captionButtonWidth_ * 3;
         api::emit::Post<api::window::events::DpiChanged>(*webView_, dpiChanged);
         
-        // 2. 注入 CSS 变量更新脚本
+        // 2. 注入 CSS 变量更新脚本（CSS px 为 DIP 单位，不得二次乘以 DPI；浮点数按经典 C locale 格式化避免小数逗号）
+        std::ostringstream scaleStream;
+        scaleStream.imbue(std::locale::classic());
+        scaleStream << std::fixed << std::setprecision(6) << dpiScale;
+        const std::string scaleAscii = scaleStream.str();
+        const std::wstring dpiScaleStr(scaleAscii.begin(), scaleAscii.end());
+        constexpr int kCaptionButtonWidthDip = 46;
         std::wstring cssUpdateScript = L"(function() {"
             L"const root = document.documentElement;"
             L"root.style.setProperty('--dpi', '" + std::to_wstring(dpi) + L"');"
-            L"root.style.setProperty('--dpi-scale', '" + std::to_wstring(dpiScale) + L"');"
-            L"root.style.setProperty('--titlebar-height', '" + std::to_wstring(titlebarHeight_) + L"px');"
-            L"root.style.setProperty('--caption-button-width', '" + std::to_wstring(captionButtonWidth_) + L"px');"
+            L"root.style.setProperty('--dpi-scale', '" + dpiScaleStr + L"');"
+            L"root.style.setProperty('--titlebar-height', '" + std::to_wstring(titlebarHeightDip_) + L"px');"
+            L"root.style.setProperty('--caption-button-width', '" + std::to_wstring(kCaptionButtonWidthDip) + L"px');"
             L"console.log('[DPI] CSS variables updated: dpi=' + " + std::to_wstring(dpi) + L");"
             L"})();";
         webView_->ExecuteScript(cssUpdateScript, nullptr);
@@ -79,8 +88,12 @@ void MainWindow::OnDpiChanged(WPARAM wParam, LPARAM lParam) {
 // ============================================
 
 void MainWindow::SetTitlebarHeight(int height) {
-    if (height > 0 && height != titlebarHeight_) {
-        titlebarHeight_ = height;
+    if (height <= 0) return;
+    titlebarHeightDip_ = height;
+    const int dpi = (hwnd_ && IsWindow(hwnd_)) ? GetDpiForWindow(hwnd_) : 96;
+    const int physicalHeight = MulDiv(titlebarHeightDip_, dpi, 96);
+    if (physicalHeight != titlebarHeight_) {
+        titlebarHeight_ = physicalHeight;
         ExtendFrameIntoClientArea();
         
         // 触发重新布局

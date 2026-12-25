@@ -9,6 +9,7 @@
 #include "core/FrontendDirectoryResolver.h"
 #include "core/WebViewContext.h"
 #include <windowsx.h>  // GET_X_LPARAM, GET_Y_LPARAM
+#include "webview/WebViewCrashPolicy.h"
 #include "webview/WebViewHost.h"
 #include "api/BridgeCore.h"
 #include "api/EventEmit.h"
@@ -39,11 +40,30 @@ WebViewDuiElementInstance::WebViewDuiElementInstance(
     }
 }
 
-WebViewDuiElementInstance::~WebViewDuiElementInstance() {
-    // 注销面板引用计数（仅在 OnWebViewReady 中注册成功后才注销）
-    if (IsWebViewReady()) {
+void WebViewDuiElementInstance::UnregisterPanelIfNeeded() {
+    if (m_panelRegistered) {
+        m_panelRegistered = false;
         WindowManager::GetInstance().UnregisterPanel();
     }
+}
+
+void WebViewDuiElementInstance::ScheduleProcessDeadRebuild() {
+    if (!m_hostWnd || !IsWindow(m_hostWnd)) return;
+    const auto decision = webview_crash_policy::DecideBrowserExitRebuild(
+        m_rebuildAttempts, m_rebuildWindowStartMs, GetTickCount64(), m_rebuildInProgress);
+    m_rebuildAttempts = decision.nextAttempts;
+    m_rebuildWindowStartMs = decision.nextWindowStartMs;
+    if (!decision.shouldRebuild) return;
+    KillTimer(m_hostWnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+    SetTimer(m_hostWnd, PROCESS_DEAD_REBUILD_TIMER_ID, PROCESS_DEAD_REBUILD_DELAY_MS, nullptr);
+}
+
+WebViewDuiElementInstance::~WebViewDuiElementInstance() {
+    if (m_hostWnd && IsWindow(m_hostWnd)) {
+        KillTimer(m_hostWnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+    }
+    m_rebuildInProgress = false;
+    UnregisterPanelIfNeeded();
     
     // 销毁 WebView
     DestroyWebView();
@@ -191,8 +211,28 @@ LRESULT WebViewDuiElementInstance::HandleMessage(HWND hwnd, UINT msg, WPARAM wPa
             break;  // 非编辑模式，交给 DefWindowProc
         }
         
+        case WM_TIMER: {
+            if (wParam == PROCESS_DEAD_REBUILD_TIMER_ID) {
+                KillTimer(hwnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+                if (IsWebViewProcessDead() && !m_rebuildInProgress && m_hostWnd && IsWindow(m_hostWnd)) {
+                    m_rebuildInProgress = true;
+                    const HWND hostWnd = m_hostWnd;
+                    DestroyWebView();
+                    if (!InitializeWebView(hostWnd, WebViewPanelMode::DuiPanel)) {
+                        m_rebuildInProgress = false;
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
+
         case WM_DESTROY: {
             // 清理
+            KillTimer(hwnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+            m_rebuildInProgress = false;
+            UnregisterPanelIfNeeded();
+            DestroyWebView();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return 0;
         }
@@ -628,20 +668,27 @@ ui_element_min_max_info WebViewDuiElementInstance::get_min_max_info() {
 }
 
 void WebViewDuiElementInstance::OnWebViewReady() {
+    m_rebuildInProgress = false;
     // 通过 WindowManager 统一分配 panelId（DUI/CUI 共用计数器）
     auto& wm = WindowManager::GetInstance();
     if (!wm.IsInitialized()) {
         wm.InitializeForPanel();
     }
-    std::string panelId = wm.GeneratePanelId();
-    SetWindowId(panelId);
+    std::string panelId = GetWindowId();
+    if (panelId.empty()) {
+        panelId = wm.GeneratePanelId();
+        SetWindowId(panelId);
+    }
     
     // 重新注册到 WebViewContext（带 windowId 和 panel 指针）
     WebViewContext::GetInstance().UnregisterInstance(GetHwnd());
     WebViewContext::GetInstance().RegisterInstance(GetHwnd(), GetWebView(), GetBridge(), panelId, this);
     
-    // WindowManager 引用计数
-    wm.RegisterPanel();
+    // WindowManager 引用计数（幂等，崩溃重建时不重复累加）
+    if (!m_panelRegistered) {
+        wm.RegisterPanel();
+        m_panelRegistered = true;
+    }
     
     // 调用基类实现
     WebViewPanel::OnWebViewReady();
@@ -661,6 +708,18 @@ void WebViewDuiElementInstance::OnWebViewReady() {
         initialized.windowId = panelId;
         api::emit::Emit<api::panel::events::Initialized>(*GetBridge(), initialized);
     }
+}
+
+void WebViewDuiElementInstance::OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedKind, bool recovered) {
+    WebViewPanel::OnWebViewProcessFailed(failedKind, recovered);
+    if (!recovered) {
+        ScheduleProcessDeadRebuild();
+    }
+}
+
+void WebViewDuiElementInstance::OnWebViewInitFailed() {
+    m_rebuildInProgress = false;
+    WebViewPanel::OnWebViewInitFailed();
 }
 
 // ============================================

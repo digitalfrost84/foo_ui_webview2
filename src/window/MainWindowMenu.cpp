@@ -103,6 +103,10 @@ void MainWindow::OnContextMenu(int x, int y) {
 }
 
 void MainWindow::ReloadFrontendForTemplateChange() {
+    if (IsWebViewProcessDead()) {
+        ScheduleProcessDeadRebuild("template-change");
+        return;
+    }
     if (!webView_ || !webView_->IsReady()) {
         return;
     }

@@ -6,12 +6,18 @@
 #include "webview/WebViewCrashPolicy.h"
 #include "settings/SecurityConfig.h"
 #include "api/BridgeCore.h"
+#include <sstream>
 
 bool MainWindow::RestoreSurfaceAfterHidden(const char* reason) {
     const char* restoreReason = (reason && reason[0]) ? reason : "hidden-restore";
 
     if (!hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) || isMinimized_) {
         return false;
+    }
+
+    if (startupRevealCommitted_ &&
+        (startupRevealSettling_ || chromePhase_ == MainChromePhase::Bootstrap || !chromeBackdropBroadcastReady_)) {
+        FinalizeStartupRevealSettlement();
     }
 
     if (startupRevealPending_ || !startupRevealCommitted_ || startupRevealSettling_) {
@@ -218,8 +224,9 @@ void MainWindow::SetBgSuspend(unsigned reason, bool active, const char* why) {
     const bool deepSuspendEnabled = security_config::IsDeepSuspendEnabled() && !sessionKeepsRunning_;
 
     // 原因未变化时通常是 no-op；但上次 hidden→visible 命令失败后，实际状态
-    // 仍与投影不一致，重试定时器必须能再次进入同一收敛逻辑。
-    if (bgSuspendReasons_ == prev &&
+    // 仍与投影不一致，重试定时器或重建后显式重投影（reason == 0）必须能再次进入同一收敛逻辑。
+    if (reason != 0 &&
+        bgSuspendReasons_ == prev &&
         currentProjection.hideSurface == bgSuspendPageHidden_) {
         return;
     }

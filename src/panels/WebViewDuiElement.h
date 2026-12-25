@@ -60,6 +60,8 @@ protected:
     // ========== WebViewPanel 虚函数重写 ==========
     
     void OnWebViewReady() override;
+    void OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedKind, bool recovered) override;
+    void OnWebViewInitFailed() override;
 
     // DUI 当前的背景色（ui_color_background）。
     COLORREF QueryHostBackground() override;
@@ -68,6 +70,8 @@ protected:
 private:
     // 窗口类名
     static constexpr wchar_t CLASS_NAME[] = L"WebViewDuiElement";
+    static constexpr UINT_PTR PROCESS_DEAD_REBUILD_TIMER_ID = 1;
+    static constexpr DWORD PROCESS_DEAD_REBUILD_DELAY_MS = 500;
     
     // 注册窗口类
     static bool RegisterWindowClass();
@@ -76,6 +80,8 @@ private:
     // 窗口过程
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    void UnregisterPanelIfNeeded();
+    void ScheduleProcessDeadRebuild();
     
     // DUI 回调
     ui_element_instance_callback::ptr m_callback;
@@ -84,6 +90,10 @@ private:
     
     // 宿主窗口
     HWND m_hostWnd = nullptr;
+    bool m_panelRegistered = false;
+    bool m_rebuildInProgress = false;
+    unsigned m_rebuildAttempts = 0;
+    unsigned long long m_rebuildWindowStartMs = 0;
     
     // DUI 编辑模式状态
     bool m_editMode = false;

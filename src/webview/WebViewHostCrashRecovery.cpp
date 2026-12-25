@@ -25,8 +25,13 @@ void WebViewHost::SetupProcessFailedHandling() {
 
     HRESULT hr = webview_->add_ProcessFailed(
         Callback<ICoreWebView2ProcessFailedEventHandler>(
-            [this](ICoreWebView2* /*sender*/,
-                   ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+            [this, state = suspendState_,
+             renderAttempts = 0u,
+             renderWindowStartMs = 0ull](ICoreWebView2* /*sender*/,
+                   ICoreWebView2ProcessFailedEventArgs* args) mutable -> HRESULT {
+                if (!state || !state->alive.load(std::memory_order_acquire)) {
+                    return S_OK;
+                }
                 COREWEBVIEW2_PROCESS_FAILED_KIND kind =
                     COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
                 if (args) {
@@ -62,12 +67,22 @@ void WebViewHost::SetupProcessFailedHandling() {
                     kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
                     kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED);
 
-                // 渲染进程类崩溃先尝试 Reload 自愈（controller / DComp 连接仍有效）。
+                // 渲染进程类崩溃先尝试 Reload 自愈，但按 60s/3 次限流避免死循环。
                 bool reloadSucceeded = false;
                 if (failureClass == webview_crash_policy::FailureClass::Render) {
-                    const HRESULT reloadHr = webview_ ? webview_->Reload() : E_FAIL;
-                    reloadSucceeded = SUCCEEDED(reloadHr);
-                    diag << " action=Reload result=" << (reloadSucceeded ? "ok" : "failed");
+                    const auto reloadDecision = webview_crash_policy::DecideRenderReload(
+                        renderAttempts, renderWindowStartMs, GetTickCount64());
+                    renderAttempts = reloadDecision.nextAttempts;
+                    renderWindowStartMs = reloadDecision.nextWindowStartMs;
+                    if (reloadDecision.shouldRebuild) {
+                        const HRESULT reloadHr = webview_ ? webview_->Reload() : E_FAIL;
+                        reloadSucceeded = SUCCEEDED(reloadHr);
+                        diag << " action=Reload attempt=" << renderAttempts
+                             << " result=" << (reloadSucceeded ? "ok" : "failed");
+                    } else {
+                        reloadSucceeded = false;
+                        diag << " action=ReloadCircuitOpen attempts=" << renderAttempts;
+                    }
                 } else if (failureClass == webview_crash_policy::FailureClass::Browser) {
                     diag << " action=needRebuild";
                 } else {

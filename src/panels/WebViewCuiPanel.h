@@ -65,6 +65,8 @@ protected:
     // ========== WebViewPanel virtual overrides ==========
     
     void OnWebViewReady() override;
+    void OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedKind, bool recovered) override;
+    void OnWebViewInitFailed() override;
 
     // Columns UI 的全局背景色（colour_background）。
     COLORREF QueryHostBackground() override;
@@ -72,6 +74,11 @@ protected:
 
 private:
     static constexpr wchar_t CLASS_NAME[] = L"WebViewCuiPanel";
+    static constexpr UINT_PTR PROCESS_DEAD_REBUILD_TIMER_ID = 1;
+    static constexpr DWORD PROCESS_DEAD_REBUILD_DELAY_MS = 500;
+
+    void UnregisterPanelIfNeeded();
+    void ScheduleProcessDeadRebuild();
 
     // 接收 Columns UI 全局颜色的变化。只用全局颜色，不实现 colours::client，
     // 所以面板不会出现在 Columns UI 的颜色设置里，也就不存在重复登记的问题。
@@ -101,5 +108,9 @@ private:
     
     uie::window_host_ptr m_host;
     HWND m_hostWnd = nullptr;
+    bool m_panelRegistered = false;
+    bool m_rebuildInProgress = false;
+    unsigned m_rebuildAttempts = 0;
+    unsigned long long m_rebuildWindowStartMs = 0;
     // 注意：面板配置使用基类 WebViewPanel::panelConfig_
 };

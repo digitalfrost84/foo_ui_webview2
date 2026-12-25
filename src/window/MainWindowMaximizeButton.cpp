@@ -20,6 +20,8 @@ void MainWindow::SetMaximizeButtonRegion(
 // 吞掉新页面在那里的点击，所以换页即作废，由新页面重新报告。
 void MainWindow::OnTopLevelNavigationStarting() {
     SetMaximizeButtonRegion(std::nullopt);
+    ClearDragRegions();
+    ClearNoDragRegions();
 }
 
 bool MainWindow::IsPointInMaximizeButton(int clientX, int clientY) const {

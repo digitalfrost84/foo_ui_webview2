@@ -10,6 +10,7 @@
 #include "prefs/PreferencesPage.h"
 #include "settings/SecurityConfig.h"
 #include "webview/HostShortcutRelay.h"
+#include "webview/WebViewCrashPolicy.h"
 #include "webview/WebViewHost.h"
 #include "api/AudioApi.h"
 #include "api/BridgeCore.h"
@@ -415,9 +416,13 @@ HWND PopupWindow::Create(const CreateParams& params, const std::string& windowId
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     
-    // 启动隐藏：不立即显示，等 WebView 页面首帧后再 reveal
+    // 启动隐藏：不立即显示，等 WebView 页面首帧后再 reveal（兜底计时器防初始化悬挂导致永久隐藏）
     startupRevealPending_ = true;
     startupRevealCommitted_ = false;
+    // Child windows arm the reveal timer after hand-off; init failures close them instead.
+    if (!params.childContent) {
+        SetTimer(hwnd_, STARTUP_REVEAL_TIMER_ID, STARTUP_REVEAL_TIMEOUT_MS, nullptr);
+    }
     
     // 应用初始鼠标穿透状态（需在窗口创建后设置 WS_EX_TRANSPARENT 扩展样式）
     if (params.clickThrough) {
@@ -1086,6 +1091,19 @@ LRESULT PopupWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     TryCommitStartupReveal();
                 }
             }
+            else if (wParam == PROCESS_DEAD_REBUILD_TIMER_ID) {
+                KillTimer(hwnd_, PROCESS_DEAD_REBUILD_TIMER_ID);
+                if (IsWebViewProcessDead() && !webViewRebuildInProgress_ && hwnd_ && IsWindow(hwnd_)) {
+                    webViewRebuildInProgress_ = true;
+                    RemoveWebViewSubclass();
+                    RemoveMoveFocusGuard();
+                    const HWND rebuildHwnd = hwnd_;
+                    DestroyWebView();
+                    if (!InitializeWebView(rebuildHwnd, WebViewPanelMode::Standalone)) {
+                        webViewRebuildInProgress_ = false;
+                    }
+                }
+            }
             return 0;
 
         case WM_DEFERRED_CHROME_REAPPLY:
@@ -1540,9 +1558,16 @@ void PopupWindow::OnCreate() {
 }
 
 void PopupWindow::OnWebViewInitFailed() {
-    if (!createParams_.childContent) return;
-    AbandonPendingNewWindow();
-    if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    webViewRebuildInProgress_ = false;
+    WebViewPanel::OnWebViewInitFailed();
+    if (createParams_.childContent) {
+        AbandonPendingNewWindow();
+        if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (startupRevealPending_ && !startupRevealCommitted_) {
+        TryCommitStartupReveal();
+    }
 }
 
 void PopupWindow::AbandonPendingNewWindow() {
@@ -1848,6 +1873,8 @@ void PopupWindow::OnDestroy() {
     KillTimer(hwnd_, CLOSE_TIMER_ID);
     KillTimer(hwnd_, STARTUP_REVEAL_TIMER_ID);
     KillTimer(hwnd_, RESIZE_COALESCE_TIMER_ID);
+    KillTimer(hwnd_, PROCESS_DEAD_REBUILD_TIMER_ID);
+    webViewRebuildInProgress_ = false;
     interactiveSizingActive_ = false;
     hasPendingInteractiveResize_ = false;
     overlayResizeHit_ = HTNOWHERE;
@@ -1874,18 +1901,23 @@ void PopupWindow::OnDestroy() {
     chromeBackdropBroadcastReady_ = false;
     DestroyWebView();
     
+    // 立即从 WindowManager 摘除槽位（释放 MAX_POPUPS 额度并从 window.list 消失），
+    // 再广播关闭事件，并将 C++ 对象析构推迟到 WndProc 退栈之后。
+    std::string id = GetWindowId();
+    auto detached = std::shared_ptr<PopupWindow>(WindowManager::GetInstance().DetachPopup(id));
+
     // 广播关闭事件
     if (!suppressLifecycleBroadcast_) {
         api::window::PopupClosedPayload payload;
-        payload.windowId = GetWindowId();
+        payload.windowId = id;
         api::emit::Broadcast<api::window::events::PopupClosed>(payload);
     }
     
-    // 从 WindowManager 注销（异步，避免在 WndProc 中锁死）
-    std::string id = GetWindowId();
-    fb2k::inMainThread([id]() {
-        WindowManager::GetInstance().RemovePopup(id);
-    });
+    if (detached) {
+        fb2k::inMainThread([detached = std::move(detached)]() mutable {
+            detached.reset();
+        });
+    }
 }
 
 void PopupWindow::OnSize(int /*width*/, int /*height*/) {
@@ -2269,6 +2301,7 @@ void PopupWindow::OnWebViewReady() {
         HandleWebMessage(json, source);
     });
     
+    webViewRebuildInProgress_ = false;
     // WebView2 子 HWND 子类化：拦截 Chromium 内部的 WM_MOUSEACTIVATE，
     // 阻止点击可交互元素时绕过 popup 顶层 MA_NOACTIVATE 拦截器。
     // 仅在标准 Controller 模式下有效（Visual Hosting 模式无子 HWND）。
@@ -2290,8 +2323,12 @@ void PopupWindow::OnWebViewReady() {
     // 导航到带 windowId/route 参数的目标 URL（仅一次导航）。开发服务器连不上时，
     // HandleNavigationCompleted 经 LoadFallbackFrontendPage 改由本地模板提供同一个页面，与主窗口一致。
     const bool viaDevServer = !IsAbsolutePageUrl(createParams_.url) && HasDevServerUrl();
-    if (NavigateToPage(viaDevServer) && viaDevServer) {
-        devServerNavPending_ = true;
+    if (NavigateToPage(viaDevServer)) {
+        if (viaDevServer) {
+            devServerNavPending_ = true;
+        }
+    } else if (!viaDevServer || !LoadFallbackFrontendPage()) {
+        HandleNavigationCompleted(false);
     }
     // 导航提交失败，或服务器收下请求却不应答时，没有导航完成事件，由超时显示窗口
     ArmStartupFallbackTimer();
@@ -2361,6 +2398,36 @@ void PopupWindow::OnWindowReadySignal(const std::string& source) {
     if (startupNavigationCompleted_ && IsStartupRevealChromeReady()) {
         KillTimer(hwnd_, STARTUP_REVEAL_TIMER_ID);
         TryCommitStartupReveal();
+    }
+}
+
+void PopupWindow::OnTopLevelNavigationStarting() {
+    ClearDragRegions();
+    ClearNoDragRegions();
+}
+
+void PopupWindow::OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedKind, bool recovered) {
+    WebViewPanel::OnWebViewProcessFailed(failedKind, recovered);
+    if (!recovered && hwnd_ && IsWindow(hwnd_)) {
+        if (createParams_.childContent) {
+            // A child window's new-window request was consumed by the hand-off and its
+            // document lived in the opener's realm, so it cannot be rebuilt. Close it
+            // immediately and re-enable a modal owner.
+            ReleaseModalOwner();
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            return;
+        }
+        const auto decision = webview_crash_policy::DecideBrowserExitRebuild(
+            browserExitRebuildAttempts_,
+            browserExitRebuildWindowStartMs_,
+            GetTickCount64(),
+            webViewRebuildInProgress_);
+        browserExitRebuildAttempts_ = decision.nextAttempts;
+        browserExitRebuildWindowStartMs_ = decision.nextWindowStartMs;
+        if (decision.shouldRebuild) {
+            KillTimer(hwnd_, PROCESS_DEAD_REBUILD_TIMER_ID);
+            SetTimer(hwnd_, PROCESS_DEAD_REBUILD_TIMER_ID, PROCESS_DEAD_REBUILD_DELAY_MS, nullptr);
+        }
     }
 }
 

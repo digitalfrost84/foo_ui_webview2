@@ -422,10 +422,10 @@ void MainWindow::ExtendFrameIntoClientArea() {
 }
 
 void MainWindow::UpdateDpiDependentSizes() {
-    int dpi = GetDpiForWindow(hwnd_);
+    int dpi = (hwnd_ && IsWindow(hwnd_)) ? GetDpiForWindow(hwnd_) : 96;
     
-    // 根据 DPI 调整尺寸
-    titlebarHeight_ = MulDiv(DEFAULT_TITLEBAR_HEIGHT, dpi, 96);
+    // 根据 DPI 调整尺寸（保留前端设定的 DIP 标题栏高度）
+    titlebarHeight_ = MulDiv(titlebarHeightDip_, dpi, 96);
     resizeBorderWidth_ = MulDiv(8, dpi, 96);
     captionButtonWidth_ = MulDiv(46, dpi, 96);
 }

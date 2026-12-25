@@ -12,6 +12,7 @@
 #include "api/generated/PanelSchema.h"
 #include "api/generated/UiSchema.h"
 #include "webview/HostShortcutRelay.h"
+#include "webview/WebViewCrashPolicy.h"
 #include "webview/WebViewHost.h"
 #include "window/WindowManager.h"
 
@@ -35,6 +36,7 @@ WebViewCuiPanel::WebViewCuiPanel() {
 WebViewCuiPanel::~WebViewCuiPanel() {
     FB2K_console_print("[WebViewCuiPanel] Destruct");
     UnregisterColourListener();
+    UnregisterPanelIfNeeded();
 }
 
 // ============================================
@@ -193,15 +195,34 @@ HWND WebViewCuiPanel::create_or_transfer_window(
     return m_hostWnd;
 }
 
+void WebViewCuiPanel::UnregisterPanelIfNeeded() {
+    if (m_panelRegistered) {
+        m_panelRegistered = false;
+        WindowManager::GetInstance().UnregisterPanel();
+    }
+}
+
+void WebViewCuiPanel::ScheduleProcessDeadRebuild() {
+    if (!m_hostWnd || !IsWindow(m_hostWnd)) return;
+    const auto decision = webview_crash_policy::DecideBrowserExitRebuild(
+        m_rebuildAttempts, m_rebuildWindowStartMs, GetTickCount64(), m_rebuildInProgress);
+    m_rebuildAttempts = decision.nextAttempts;
+    m_rebuildWindowStartMs = decision.nextWindowStartMs;
+    if (!decision.shouldRebuild) return;
+    KillTimer(m_hostWnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+    SetTimer(m_hostWnd, PROCESS_DEAD_REBUILD_TIMER_ID, PROCESS_DEAD_REBUILD_DELAY_MS, nullptr);
+}
+
 void WebViewCuiPanel::destroy_window() {
     FB2K_console_print("[WebViewCuiPanel] destroy_window");
 
     UnregisterColourListener();
 
-    // 注销面板引用计数（仅在 OnWebViewReady 中注册成功后才注销）
-    if (IsWebViewReady()) {
-        WindowManager::GetInstance().UnregisterPanel();
+    if (m_hostWnd && IsWindow(m_hostWnd)) {
+        KillTimer(m_hostWnd, PROCESS_DEAD_REBUILD_TIMER_ID);
     }
+    m_rebuildInProgress = false;
+    UnregisterPanelIfNeeded();
     DestroyWebView();
     
     if (m_hostWnd != nullptr) {
@@ -217,20 +238,27 @@ void WebViewCuiPanel::destroy_window() {
 // ============================================
 
 void WebViewCuiPanel::OnWebViewReady() {
+    m_rebuildInProgress = false;
     // 通过 WindowManager 统一分配 panelId（DUI/CUI 共用计数器）
     auto& wm = WindowManager::GetInstance();
     if (!wm.IsInitialized()) {
         wm.InitializeForPanel();
     }
-    std::string panelId = wm.GeneratePanelId();
-    SetWindowId(panelId);
+    std::string panelId = GetWindowId();
+    if (panelId.empty()) {
+        panelId = wm.GeneratePanelId();
+        SetWindowId(panelId);
+    }
     
     // 重新注册到 WebViewContext（带 windowId 和 panel 指针）
     WebViewContext::GetInstance().UnregisterInstance(GetHwnd());
     WebViewContext::GetInstance().RegisterInstance(GetHwnd(), GetWebView(), GetBridge(), panelId, this);
     
-    // WindowManager 引用计数
-    wm.RegisterPanel();
+    // WindowManager 引用计数（幂等，崩溃重建时不重复累加）
+    if (!m_panelRegistered) {
+        wm.RegisterPanel();
+        m_panelRegistered = true;
+    }
     
     // Call base implementation (register APIs, setup callbacks, load frontend)
     WebViewPanel::OnWebViewReady();
@@ -245,6 +273,18 @@ void WebViewCuiPanel::OnWebViewReady() {
         initialized.windowId = panelId;
         api::emit::Emit<api::panel::events::Initialized>(*GetBridge(), initialized);
     }
+}
+
+void WebViewCuiPanel::OnWebViewProcessFailed(COREWEBVIEW2_PROCESS_FAILED_KIND failedKind, bool recovered) {
+    WebViewPanel::OnWebViewProcessFailed(failedKind, recovered);
+    if (!recovered) {
+        ScheduleProcessDeadRebuild();
+    }
+}
+
+void WebViewCuiPanel::OnWebViewInitFailed() {
+    m_rebuildInProgress = false;
+    WebViewPanel::OnWebViewInitFailed();
 }
 
 // ============================================
@@ -399,12 +439,30 @@ LRESULT WebViewCuiPanel::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             break;
         
+        case WM_TIMER:
+            if (wParam == PROCESS_DEAD_REBUILD_TIMER_ID) {
+                KillTimer(hwnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+                if (IsWebViewProcessDead() && !m_rebuildInProgress && m_hostWnd && IsWindow(m_hostWnd)) {
+                    m_rebuildInProgress = true;
+                    const HWND hostWnd = m_hostWnd;
+                    DestroyWebView();
+                    if (!InitializeWebView(hostWnd, WebViewPanelMode::CuiPanel)) {
+                        m_rebuildInProgress = false;
+                    }
+                }
+                return 0;
+            }
+            break;
+
         // 吞掉 WM_CONTEXTMENU，防止冒泡到 CUI 父窗口弹出 fb2k 主菜单
         // WebView2 JS 层通过 DOM contextmenu 事件自行处理右键菜单
         case WM_CONTEXTMENU:
             return 0;
         
         case WM_DESTROY:
+            KillTimer(hwnd, PROCESS_DEAD_REBUILD_TIMER_ID);
+            m_rebuildInProgress = false;
+            UnregisterPanelIfNeeded();
             DestroyWebView();
             return 0;
     }
