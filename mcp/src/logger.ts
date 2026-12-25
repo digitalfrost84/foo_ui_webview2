@@ -5,7 +5,19 @@
  * and operational logging to be routed to stderr.
  */
 
-type LogLevel = "info" | "warn" | "error" | "debug";
+type LogLevel = "debug" | "info" | "warn" | "error";
+
+const LEVEL_RANK: Record<LogLevel, number> = {
+    debug: 0,
+    info: 1,
+    warn: 2,
+    error: 3,
+};
+
+function minLevel(): LogLevel {
+    const raw = (process.env.FB2K_LOG_LEVEL || "info").toLowerCase();
+    return raw in LEVEL_RANK ? (raw as LogLevel) : "info";
+}
 
 interface LogEntry {
     ts: string;
@@ -15,13 +27,25 @@ interface LogEntry {
 }
 
 function emit(level: LogLevel, msg: string, data?: Record<string, unknown>): void {
+    if (LEVEL_RANK[level] < LEVEL_RANK[minLevel()]) return;
+    // Place structured header fields after `...data` so caller fields cannot overwrite ts/level/msg.
     const entry: LogEntry = {
+        ...data,
         ts: new Date().toISOString(),
         level,
         msg,
-        ...data,
     };
-    process.stderr.write(JSON.stringify(entry) + "\n");
+    let line: string;
+    try {
+        line = JSON.stringify(entry) + "\n";
+    } catch {
+        line = JSON.stringify({ ts: entry.ts, level, msg, serializationError: true }) + "\n";
+    }
+    try {
+        process.stderr.write(line);
+    } catch {
+        // Ignore stderr EPIPE / closed pipe errors so logging never crashes the server.
+    }
 }
 
 export const logger = {

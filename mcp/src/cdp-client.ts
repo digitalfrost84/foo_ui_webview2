@@ -99,6 +99,9 @@ export interface ConsoleMessage {
  */
 export class CdpClient {
     private client: CDP.Client | null = null;
+    private connectPromise: Promise<void> | null = null;
+    private connectEpoch = 0;
+    private screenshotTail: Promise<unknown> = Promise.resolve();
     private readonly options: ResolvedOptions;
     private reconnectCount = 0;
     private lastActivityMs = 0;
@@ -123,64 +126,106 @@ export class CdpClient {
      */
     async connect(): Promise<void> {
         if (this.client) return;
-        await this.withTimeout(
-            this.connectInternal(),
+        if (this.connectPromise) {
+            return this.connectPromise;
+        }
+        const epoch = this.connectEpoch;
+        let timedOut = false;
+        const attempt = this.withTimeout(
+            this.connectInternal(() => timedOut || epoch !== this.connectEpoch),
             this.options.connectTimeoutMs,
             "connect"
-        );
+        ).catch((err) => {
+            timedOut = true;
+            throw err;
+        });
+        this.connectPromise = attempt;
+        try {
+            await attempt;
+        } finally {
+            if (this.connectPromise === attempt) {
+                this.connectPromise = null;
+            }
+        }
     }
 
-    private async connectInternal(): Promise<void> {
+    private async connectInternal(isCancelled: () => boolean): Promise<void> {
+        let created: CDP.Client | null = null;
         try {
             const targets = await CDP.List({
                 host: this.options.host,
                 port: this.options.port,
             });
+            if (isCancelled()) return;
 
             const pageTarget = this.selectPageTarget(targets);
 
-            this.client = await CDP({
+            created = await CDP({
                 host: this.options.host,
                 port: this.options.port,
                 target: pageTarget,
             });
+            if (isCancelled()) {
+                await created.close().catch(() => undefined);
+                created = null;
+                return;
+            }
 
             // Listen for console calls and unhandled exceptions. Enabling the Runtime domain
             // also flushes buffered messages logged prior to connection establishment.
-            this.client.on("Runtime.consoleAPICalled", (event: unknown) => {
+            created.on("Runtime.consoleAPICalled", (event: unknown) => {
                 this.recordConsole(consoleCallMessage(event));
             });
-            this.client.on("Runtime.exceptionThrown", (event: unknown) => {
+            created.on("Runtime.exceptionThrown", (event: unknown) => {
                 this.recordConsole(exceptionMessage(event));
             });
 
             // Enable Runtime and Page domains (Page is required for screenshots and layout metrics).
             await Promise.all([
-                this.client.Runtime.enable(),
-                this.client.Page.enable(),
+                created.Runtime.enable(),
+                created.Page.enable(),
             ]);
+            if (isCancelled()) {
+                await created.close().catch(() => undefined);
+                created = null;
+                return;
+            }
 
             // Issue a 1x1 warmup screenshot to prime the WebView2 rendering pipeline,
             // preventing an ~8s latency spike on the initial real screenshot request.
             // Bounded with a timeout so a suspended page does not block connection.
             await this.withTimeout(
-                this.client.Page.captureScreenshot({
+                created.Page.captureScreenshot({
                     format: "png",
                     clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 },
                 }),
                 this.options.warmupTimeoutMs,
                 "warmup screenshot"
             ).catch(() => undefined);
+            if (isCancelled()) {
+                await created.close().catch(() => undefined);
+                created = null;
+                return;
+            }
 
+            this.client = created;
             this.reconnectCount = 0;
             this.touch();
 
-            // Clear client reference when the WebSocket connection closes.
-            this.client.on("disconnect", () => {
-                this.client = null;
+            // Clear client reference only if this exact socket is still active.
+            const ownedClient = created;
+            ownedClient.on("disconnect", () => {
+                if (this.client === ownedClient) {
+                    this.client = null;
+                }
             });
         } catch (err) {
-            this.client = null;
+            if (created) {
+                if (this.client === created) {
+                    this.client = null;
+                }
+                await created.close().catch(() => undefined);
+            }
             throw new Error(
                 `Failed to connect to WebView2 CDP at ${this.options.host}:${this.options.port}. ` +
                 `Ensure fb2k is running and DevTools is enabled. Original error: ${err}`
@@ -242,9 +287,11 @@ export class CdpClient {
     }
 
     /**
-     * Close the CDP connection. No-op if not connected.
+     * Close the CDP connection and cancel any in-flight connect attempt.
      */
     async disconnect(): Promise<void> {
+        this.connectEpoch += 1;
+        this.connectPromise = null;
         if (this.client) {
             const client = this.client;
             this.client = null;
@@ -277,8 +324,10 @@ export class CdpClient {
         for (let i = 0; i <= this.options.maxReconnect; i++) {
             try {
                 if (i > 0) {
-                    const delay = this.options.reconnectBaseMs * Math.pow(2, i - 1);
-                    await new Promise((r) => setTimeout(r, delay));
+                    this.reconnectCount += 1;
+                    const base = this.options.reconnectBaseMs * Math.pow(2, i - 1);
+                    const jitter = Math.floor(base * (0.75 + Math.random() * 0.5));
+                    await new Promise((r) => setTimeout(r, jitter));
                 }
                 await this.connect();
                 return;
@@ -310,7 +359,7 @@ export class CdpClient {
 
         const result = await this.withTimeout(
             this.evaluateRaw(
-                `(async () => { try { return await ${expression}; } catch(e) { return { __error: e.message }; } })()`
+                `(async () => { try { return await ${expression}; } catch(e) { return { __error: (e && typeof e === 'object' && 'message' in e) ? String(e.message) : String(e) }; } })()`
             ),
             this.options.invokeTimeoutMs,
             `fb2k.invoke('${method}')`
@@ -349,37 +398,64 @@ export class CdpClient {
      * @returns Base64-encoded PNG image data.
      */
     async screenshot(options?: { fullPage?: boolean }): Promise<string> {
-        await this.ensureConnected();
-        return this.withTimeout(
-            this.screenshotInternal(options),
-            this.options.screenshotTimeoutMs,
-            "screenshot"
-        );
+        const run = async (): Promise<string> => {
+            await this.ensureConnected();
+            return this.screenshotInternal(options);
+        };
+        const queued = this.screenshotTail.then(run, run);
+        this.screenshotTail = queued.catch(() => undefined);
+        return queued;
     }
 
     private async screenshotInternal(options?: { fullPage?: boolean }): Promise<string> {
-        if (options?.fullPage) {
-            // Measure full scrollable content size and apply layout override.
-            const metrics = await this.client!.Page.getLayoutMetrics();
-            const { width, height } = metrics.contentSize;
-            await this.client!.Emulation.setDeviceMetricsOverride({
-                width: Math.ceil(width),
-                height: Math.ceil(height),
-                deviceScaleFactor: 1,
-                mobile: false,
-            });
+        const client = this.client;
+        if (!client) {
+            throw new Error("CDP client is not connected");
         }
+        let overridden = false;
+        try {
+            const data = await this.withTimeout(
+                (async () => {
+                    if (options?.fullPage) {
+                        // Measure full scrollable content size and apply layout override.
+                        const metrics = await client.Page.getLayoutMetrics();
+                        const { width, height } = metrics.contentSize;
+                        overridden = true;
+                        await client.Emulation.setDeviceMetricsOverride({
+                            width: Math.ceil(width),
+                            height: Math.ceil(height),
+                            deviceScaleFactor: 1,
+                            mobile: false,
+                        });
+                    }
 
-        const { data } = await this.client!.Page.captureScreenshot({
-            format: "png",
-        });
+                    const shot = await client.Page.captureScreenshot({
+                        format: "png",
+                    });
+                    return shot.data;
+                })(),
+                this.options.screenshotTimeoutMs,
+                "screenshot"
+            );
 
-        if (options?.fullPage) {
-            await this.client!.Emulation.clearDeviceMetricsOverride();
+            this.touch();
+            return data;
+        } finally {
+            if (overridden) {
+                try {
+                    await this.withTimeout(
+                        client.Emulation.clearDeviceMetricsOverride(),
+                        this.options.pingTimeoutMs,
+                        "clearDeviceMetricsOverride"
+                    );
+                } catch {
+                    if (this.client === client) {
+                        this.client = null;
+                    }
+                    await client.close().catch(() => undefined);
+                }
+            }
         }
-
-        this.touch();
-        return data;
     }
 
     /**
@@ -406,8 +482,12 @@ export class CdpClient {
     // ── Internal helpers ──
 
     private async evaluateRaw(expression: string): Promise<unknown> {
+        const client = this.client;
+        if (!client) {
+            throw new Error("CDP client is not connected");
+        }
         const { result, exceptionDetails } =
-            await this.client!.Runtime.evaluate({
+            await client.Runtime.evaluate({
                 expression,
                 awaitPromise: true,
                 returnByValue: true,
@@ -462,6 +542,12 @@ export class CdpClient {
         });
         try {
             return await Promise.race([work, timeoutPromise]);
+        } catch (err) {
+            // Prevent stale wedged sockets from being reused across pingIdleMs on operational timeouts.
+            if (err instanceof Error && err.message.includes("timed out after") && label !== "warmup screenshot" && label !== "connection health check") {
+                this.lastActivityMs = 0;
+            }
+            throw err;
         } finally {
             clearTimeout(timer);
         }

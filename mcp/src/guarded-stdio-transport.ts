@@ -10,13 +10,18 @@ import {
 
 import { findRuntimeValueIssue } from "./tool-schema.js";
 
+/** Maximum permitted bytes for a single newline-delimited JSON-RPC frame (16 MiB). */
+export const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
+
 /**
  * Stdio server transport that validates inbound JSON-RPC payloads for prototype pollution
  * and structural safety prior to SDK message parsing.
  */
 export class GuardedStdioServerTransport implements Transport {
-    private buffer = Buffer.alloc(0);
+    private buffer: Buffer = Buffer.alloc(0);
     private started = false;
+    private closed = false;
+    private discardingOversizedLine = false;
 
     onclose?: () => void;
     onerror?: (error: Error) => void;
@@ -24,13 +29,61 @@ export class GuardedStdioServerTransport implements Transport {
 
     constructor(
         private readonly stdin: Readable = process.stdin,
-        private readonly stdout: Writable = process.stdout
+        private readonly stdout: Writable = process.stdout,
+        private readonly maxLineBytes: number = DEFAULT_MAX_LINE_BYTES
     ) {}
 
     private readonly handleData = (chunk: Buffer | string): void => {
-        const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-        this.buffer = Buffer.concat([this.buffer, bytes]);
-        this.processBuffer();
+        let bytes: Buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        while (bytes.length > 0 && !this.closed) {
+            if (this.discardingOversizedLine) {
+                const newline = bytes.indexOf("\n");
+                if (newline < 0) {
+                    return;
+                }
+                this.discardingOversizedLine = false;
+                bytes = bytes.subarray(newline + 1);
+                continue;
+            }
+
+            const newline = bytes.indexOf("\n");
+            if (newline < 0) {
+                if (this.buffer.length + bytes.length > this.maxLineBytes) {
+                    this.buffer = Buffer.alloc(0);
+                    this.discardingOversizedLine = true;
+                    this.onerror?.(new Error(`JSON-RPC frame exceeds maximum size of ${this.maxLineBytes} bytes`));
+                    return;
+                }
+                this.buffer = this.buffer.length > 0
+                    ? Buffer.concat([this.buffer, bytes])
+                    : Buffer.from(bytes);
+                return;
+            }
+
+            const frameBytes = this.buffer.length + newline;
+            const afterNewline = bytes.subarray(newline + 1);
+            if (frameBytes > this.maxLineBytes) {
+                this.buffer = Buffer.alloc(0);
+                this.onerror?.(new Error(`JSON-RPC frame exceeds maximum size of ${this.maxLineBytes} bytes`));
+                bytes = afterNewline;
+                continue;
+            }
+
+            const frameBuffer = this.buffer.length > 0
+                ? Buffer.concat([this.buffer, bytes.subarray(0, newline)])
+                : bytes.subarray(0, newline);
+            this.buffer = Buffer.alloc(0);
+            bytes = afterNewline;
+
+            const line = frameBuffer.toString("utf8").replace(/\r$/, "");
+            if (line.length > 0) {
+                this.processLine(line);
+            }
+        }
+    };
+
+    private readonly handleEnd = (): void => {
+        void this.close();
     };
 
     private readonly handleError = (error: Error): void => {
@@ -46,19 +99,30 @@ export class GuardedStdioServerTransport implements Transport {
             throw new Error("GuardedStdioServerTransport already started");
         }
         this.started = true;
+        this.closed = false;
         this.stdin.on("data", this.handleData);
+        this.stdin.on("end", this.handleEnd);
+        this.stdin.on("close", this.handleEnd);
         this.stdin.on("error", this.handleError);
         this.stdout.on("error", this.handleOutputError);
     }
 
     async close(): Promise<void> {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        this.started = false;
         this.stdin.off("data", this.handleData);
+        this.stdin.off("end", this.handleEnd);
+        this.stdin.off("close", this.handleEnd);
         this.stdin.off("error", this.handleError);
         this.stdout.off("error", this.handleOutputError);
         if (this.stdin.listenerCount("data") === 0) {
             this.stdin.pause();
         }
         this.buffer = Buffer.alloc(0);
+        this.discardingOversizedLine = false;
         this.onclose?.();
     }
 
@@ -77,6 +141,7 @@ export class GuardedStdioServerTransport implements Transport {
             const cleanup = (): void => {
                 this.stdout.off("drain", handleDrain);
                 this.stdout.off("error", handleWriteError);
+                this.stdout.off("close", handleWriteClose);
             };
             const settle = (error?: Error | null): void => {
                 if (settled) {
@@ -102,6 +167,9 @@ export class GuardedStdioServerTransport implements Transport {
             const handleWriteError = (error: Error): void => {
                 settle(error);
             };
+            const handleWriteClose = (): void => {
+                settle(new Error("Output stream closed before write drained"));
+            };
             try {
                 const accepted = this.stdout.write(serialized, (error) => {
                     if (error) {
@@ -115,24 +183,13 @@ export class GuardedStdioServerTransport implements Transport {
                 if (waitingForDrain) {
                     this.stdout.once("drain", handleDrain);
                     this.stdout.once("error", handleWriteError);
+                    this.stdout.once("close", handleWriteClose);
                 }
                 finishWhenReady();
             } catch (error) {
                 settle(toError(error));
             }
         });
-    }
-
-    private processBuffer(): void {
-        while (true) {
-            const newline = this.buffer.indexOf("\n");
-            if (newline < 0) {
-                return;
-            }
-            const line = this.buffer.toString("utf8", 0, newline).replace(/\r$/, "");
-            this.buffer = this.buffer.subarray(newline + 1);
-            this.processLine(line);
-        }
     }
 
     private processLine(line: string): void {

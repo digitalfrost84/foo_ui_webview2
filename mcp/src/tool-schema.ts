@@ -466,13 +466,19 @@ export function findUnsafeObjectStructureIssue(
     );
 }
 
+const MAX_TRAVERSAL_DEPTH = 64;
+
 function findUnsafeObjectStructureIssueRecursive(
     value: unknown,
     path: string,
-    activePaths: WeakMap<object, string>
+    activePaths: WeakMap<object, string>,
+    depth = 0
 ): string | undefined {
     if (value === null || typeof value !== "object") {
         return undefined;
+    }
+    if (depth > MAX_TRAVERSAL_DEPTH) {
+        return `${path} exceeds maximum nesting depth (${MAX_TRAVERSAL_DEPTH})`;
     }
     const existingPath = activePaths.get(value);
     if (existingPath !== undefined) {
@@ -503,7 +509,8 @@ function findUnsafeObjectStructureIssueRecursive(
             const issue = findUnsafeObjectStructureIssueRecursive(
                 descriptor.value,
                 keyPath,
-                activePaths
+                activePaths,
+                depth + 1
             );
             if (issue) {
                 return issue;
@@ -518,7 +525,8 @@ function findUnsafeObjectStructureIssueRecursive(
 function findRuntimeValueIssueRecursive(
     value: unknown,
     path: string,
-    activePaths: WeakMap<object, string>
+    activePaths: WeakMap<object, string>,
+    depth = 0
 ): string | undefined {
     if (value === null || typeof value === "string" || typeof value === "boolean") {
         return undefined;
@@ -531,6 +539,9 @@ function findRuntimeValueIssueRecursive(
     if (typeof value !== "object") {
         return `${path} must be a JSON value`;
     }
+    if (depth > MAX_TRAVERSAL_DEPTH) {
+        return `${path} exceeds maximum nesting depth (${MAX_TRAVERSAL_DEPTH})`;
+    }
     const existingPath = activePaths.get(value);
     if (existingPath !== undefined) {
         return `${path} contains a circular value reference to ${existingPath}`;
@@ -538,8 +549,8 @@ function findRuntimeValueIssueRecursive(
     activePaths.set(value, path);
     try {
         return Array.isArray(value)
-            ? findJsonArrayIssue(value, path, activePaths)
-            : findJsonObjectIssue(value, path, activePaths);
+            ? findJsonArrayIssue(value, path, activePaths, depth + 1)
+            : findJsonObjectIssue(value, path, activePaths, depth + 1);
     } finally {
         activePaths.delete(value);
     }
@@ -548,41 +559,49 @@ function findRuntimeValueIssueRecursive(
 function findJsonArrayIssue(
     value: unknown[],
     path: string,
-    activePaths: WeakMap<object, string>
+    activePaths: WeakMap<object, string>,
+    depth: number
 ): string | undefined {
     if (Object.getPrototypeOf(value) !== Array.prototype) {
         return `${path} must be a plain JSON array`;
     }
-    const allowedKeys = new Set(["length"]);
     for (let index = 0; index < value.length; index += 1) {
-        allowedKeys.add(String(index));
         if (!Object.hasOwn(value, index)) {
             return `${path}[${index}] must not be a sparse array item`;
         }
     }
-    if (Reflect.ownKeys(value).some((key) => !allowedKeys.has(String(key)))) {
-        return `${path} must not contain non-JSON array properties`;
+    for (const key of Reflect.ownKeys(value)) {
+        if (key === "length") continue;
+        if (typeof key !== "string") {
+            return `${path} must not contain non-JSON array properties`;
+        }
+        const idx = Number(key);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= value.length || String(idx) !== key) {
+            return `${path} must not contain non-JSON array properties`;
+        }
     }
-    return findJsonPropertyIssue(value, path, activePaths, true);
+    return findJsonPropertyIssue(value, path, activePaths, true, depth);
 }
 
 function findJsonObjectIssue(
     value: object,
     path: string,
-    activePaths: WeakMap<object, string>
+    activePaths: WeakMap<object, string>,
+    depth: number
 ): string | undefined {
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
         return `${path} must be a plain JSON object`;
     }
-    return findJsonPropertyIssue(value, path, activePaths, false);
+    return findJsonPropertyIssue(value, path, activePaths, false, depth);
 }
 
 function findJsonPropertyIssue(
     value: object,
     path: string,
     activePaths: WeakMap<object, string>,
-    array: boolean
+    array: boolean,
+    depth: number
 ): string | undefined {
     for (const key of Reflect.ownKeys(value)) {
         if (array && key === "length") {
@@ -592,7 +611,7 @@ function findJsonPropertyIssue(
             return `${path} must not contain symbol properties`;
         }
         const keyPath = array ? `${path}[${key}]` : `${path}.${key}`;
-        const issue = findJsonDataPropertyIssue(value, key, keyPath, activePaths);
+        const issue = findJsonDataPropertyIssue(value, key, keyPath, activePaths, depth);
         if (issue) {
             return issue;
         }
@@ -604,7 +623,8 @@ function findJsonDataPropertyIssue(
     value: object,
     key: string,
     path: string,
-    activePaths: WeakMap<object, string>
+    activePaths: WeakMap<object, string>,
+    depth: number
 ): string | undefined {
     if (isPrototypeSensitiveName(key)) {
         return `${path} uses a prototype-sensitive property name`;
@@ -613,7 +633,7 @@ function findJsonDataPropertyIssue(
     if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) {
         return `${path} must be a plain JSON data property`;
     }
-    return findRuntimeValueIssueRecursive(descriptor.value, path, activePaths);
+    return findRuntimeValueIssueRecursive(descriptor.value, path, activePaths, depth);
 }
 
 function validateJsonValue(

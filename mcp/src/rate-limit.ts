@@ -12,7 +12,7 @@ export interface RateLimitOptions {
     burst: number;
     /** Sustained call rate allowed per second once burst capacity is exhausted. */
     perSecond: number;
-    /** Timestamp provider returning epoch milliseconds; defaults to `Date.now`. */
+    /** Timestamp provider returning milliseconds; defaults to monotonic `performance.now`. */
     now?: () => number;
 }
 
@@ -33,7 +33,7 @@ export class CallRateLimiter {
         }
         this.burst = options.burst;
         this.perSecond = options.perSecond;
-        this.now = options.now ?? Date.now;
+        this.now = options.now ?? (() => performance.now());
         this.tokens = this.burst;
         this.last = this.now();
     }
@@ -46,7 +46,8 @@ export class CallRateLimiter {
      */
     take(): number {
         const now = this.now();
-        this.tokens = Math.min(this.burst, this.tokens + ((now - this.last) * this.perSecond) / 1000);
+        const elapsedMs = Math.max(0, now - this.last);
+        this.tokens = Math.min(this.burst, this.tokens + (elapsedMs * this.perSecond) / 1000);
         this.last = now;
         if (this.tokens >= 1) {
             this.tokens -= 1;

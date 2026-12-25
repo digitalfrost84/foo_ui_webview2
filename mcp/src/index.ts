@@ -32,8 +32,16 @@ function positiveInt(name: string, fallback: number): number {
     return fallback;
 }
 
+/** Parses a valid TCP port (1..65535) from an environment variable, returning `fallback` if unset or invalid. */
+function portNumber(name: string, fallback: number): number {
+    const value = positiveInt(name, fallback);
+    if (value <= 65535) return value;
+    logger.warn(`ignoring ${name}: expected a TCP port between 1 and 65535`, { value });
+    return fallback;
+}
+
 // ── CDP connection parameters ──
-const CDP_PORT = parseInt(process.env.FB2K_CDP_PORT || "9222", 10);
+const CDP_PORT = portNumber("FB2K_CDP_PORT", 9222);
 const CDP_HOST = process.env.FB2K_CDP_HOST || "localhost";
 // Optional URL substring filter to target a specific WebView2 instance
 // when multiple panels, popups, or overlays share the remote debugging port.
@@ -70,6 +78,7 @@ const tools = [
         readOnly: READ_ONLY,
         enableEval: ENABLE_EVAL,
         maxResponseChars: MAX_RESPONSE_CHARS,
+        maxImageBytes: MAX_IMAGE_BYTES,
         limiter,
     }),
 ];
@@ -78,12 +87,31 @@ const tools = [
 
 async function main() {
     const transport = new GuardedStdioServerTransport();
+    let shuttingDown = false;
+    const shutdown = async (reason: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        logger.info("Shutting down MCP server", { reason });
+        const forceExit = setTimeout(() => process.exit(0), 2_000);
+        forceExit.unref();
+        await Promise.allSettled([cdp.disconnect(), server.close()]);
+        process.exit(0);
+    };
+    transport.onclose = () => {
+        void shutdown("transport_closed");
+    };
+    process.once("SIGINT", () => { void shutdown("SIGINT"); });
+    process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
+
     await server.connect(transport);
     logger.info("Server started", {
         version,
         cdpHost: CDP_HOST,
         cdpPort: CDP_PORT,
         readOnly: READ_ONLY,
+        enableEval: ENABLE_EVAL,
+        maxResponseChars: MAX_RESPONSE_CHARS,
+        maxImageBytes: MAX_IMAGE_BYTES,
         tools: tools.length,
     });
 

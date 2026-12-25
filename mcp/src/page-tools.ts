@@ -12,7 +12,14 @@ import { z } from "zod";
 import type { BridgeExecutor } from "./bridge-executor.js";
 import { CONSOLE_CAPACITY, DEFAULT_CONSOLE_LIMIT } from "./cdp-client.js";
 import { withRateLimit, type CallRateLimiter } from "./rate-limit.js";
-import { DEFAULT_MAX_RESPONSE_CHARS, errorMessage, errorResult, jsonResult, textResult } from "./tool-results.js";
+import {
+    DEFAULT_MAX_IMAGE_BYTES,
+    DEFAULT_MAX_RESPONSE_CHARS,
+    errorMessage,
+    errorResult,
+    jsonResult,
+    textResult,
+} from "./tool-results.js";
 import type { ToolAnnotations } from "./types.js";
 
 /** Registration options and execution constraints for page tools. */
@@ -23,6 +30,8 @@ export interface PageToolOptions {
     enableEval?: boolean;
     /** Maximum character count for text results before truncation. */
     maxResponseChars?: number;
+    /** Maximum decoded byte size for screenshot images before omission. */
+    maxImageBytes?: number;
     /** Rate limiter applied to tool executions; omitted if calls are unthrottled. */
     limiter?: CallRateLimiter;
 }
@@ -54,9 +63,17 @@ const INSPECT_DESCRIPTION = [
 ].join("\n");
 
 // Traverses the DOM tree and formats each element as a line of text, truncating leaf text nodes to 80 characters.
+// Bounded in depth and total visited nodes inside the browser to avoid multi-MB serialization stalls.
 const DOM_SNAPSHOT_SCRIPT = `
 (function() {
+    if (!document.documentElement) return '';
+    const MAX_DEPTH = 64;
+    const MAX_NODES = 10000;
+    let visited = 0;
+    let truncated = false;
     function walk(el, depth) {
+        if (visited >= MAX_NODES) { truncated = true; return ''; }
+        visited += 1;
         const indent = '  '.repeat(depth);
         const tag = el.tagName?.toLowerCase() || '#text';
         const id = el.id ? '#' + el.id : '';
@@ -67,12 +84,19 @@ const DOM_SNAPSHOT_SCRIPT = `
             ? ' "' + el.childNodes[0].textContent.trim().substring(0, 80) + '"'
             : '';
         let result = indent + tag + id + cls + text + '\\n';
+        if (depth >= MAX_DEPTH) {
+            if ((el.children || []).length > 0) result += indent + '  [max depth reached]\\n';
+            return result;
+        }
         for (const child of el.children || []) {
             result += walk(child, depth + 1);
+            if (truncated) break;
         }
         return result;
     }
-    return walk(document.documentElement, 0);
+    let out = walk(document.documentElement, 0);
+    if (truncated) out += '[DOM snapshot truncated after ' + MAX_NODES + ' nodes]\\n';
+    return out;
 })()
 `;
 
@@ -99,11 +123,12 @@ const evaluateSchema = z.strictObject({
  */
 export function registerPageTools(server: McpServer, page: PageAccess, options: PageToolOptions = {}): string[] {
     const maxChars = options.maxResponseChars ?? DEFAULT_MAX_RESPONSE_CHARS;
+    const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
     server.registerTool(PAGE_INSPECT, {
         description: INSPECT_DESCRIPTION,
         inputSchema: inspectSchema,
         annotations: INSPECT_ANNOTATIONS,
-    }, withRateLimit(options.limiter, (args: z.infer<typeof inspectSchema>) => inspect(page, args, maxChars)));
+    }, withRateLimit(options.limiter, (args: z.infer<typeof inspectSchema>) => inspect(page, args, maxChars, maxImageBytes)));
     const registered = [PAGE_INSPECT];
     if (options.enableEval && !options.readOnly) {
         server.registerTool(PAGE_EVALUATE, {
@@ -128,7 +153,8 @@ export function registerPageTools(server: McpServer, page: PageAccess, options: 
 async function inspect(
     page: PageAccess,
     args: z.infer<typeof inspectSchema>,
-    maxChars: number
+    maxChars: number,
+    maxImageBytes: number
 ): Promise<CallToolResult> {
     const { action, fullPage, limit } = args;
     if (fullPage !== undefined && action !== "screenshot") {
@@ -139,10 +165,20 @@ async function inspect(
     }
     try {
         switch (action) {
-            case "screenshot":
+            case "screenshot": {
+                const data = await page.screenshot({ fullPage });
+                const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+                const decodedBytes = Math.max(0, Math.floor((data.length / 4) * 3) - padding);
+                if (decodedBytes > maxImageBytes) {
+                    return textResult(
+                        `[Screenshot not attached: it has ${decodedBytes} bytes, more than the ${maxImageBytes} this server attaches (FB2K_MAX_IMAGE_BYTES).]`,
+                        maxChars
+                    );
+                }
                 return {
-                    content: [{ type: "image", data: await page.screenshot({ fullPage }), mimeType: "image/png" }],
+                    content: [{ type: "image", data, mimeType: "image/png" }],
                 };
+            }
             case "domSnapshot":
                 return textResult(String(await page.evaluate(DOM_SNAPSHOT_SCRIPT)), maxChars);
             case "consoleMessages": {
