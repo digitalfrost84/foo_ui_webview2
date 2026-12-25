@@ -28,12 +28,16 @@ interface Waiter {
     reject: (error: unknown) => void;
 }
 
+/** Bounded dedup window for monotonically increasing `eventSeq` values. */
+const MAX_SEEN_EVENT_SEQS = 4096;
+
 /** Store document events across response races and reconcile missing operation results. */
 export class SessionEvents {
     private sessionId?: string;
     private disposed = false;
     private early: JitSessionClientEvent[] = [];
     private readonly seen = new Set<number>();
+    private seenFloor = 0;
     private readonly operations = new Map<string, JitSessionOperation>();
     private readonly waiters = new Map<string, Set<Waiter>>();
     private readonly listeners = new Set<(event: JitSessionClientEvent) => void>();
@@ -56,6 +60,7 @@ export class SessionEvents {
         this.rejectAll(new Error('JIT session changed'));
         this.sessionId = sessionId;
         this.seen.clear();
+        this.seenFloor = 0;
         this.operations.clear();
         const early = this.early;
         this.early = [];
@@ -76,8 +81,16 @@ export class SessionEvents {
             if (this.early.length > 256) this.early.shift();
             return;
         }
-        if (event.payload.sessionId !== this.sessionId || this.seen.has(event.payload.eventSeq)) return;
-        this.seen.add(event.payload.eventSeq);
+        const seq = event.payload.eventSeq;
+        if (event.payload.sessionId !== this.sessionId || seq <= this.seenFloor || this.seen.has(seq)) return;
+        this.seen.add(seq);
+        if (this.seen.size > MAX_SEEN_EVENT_SEQS) {
+            const oldest = this.seen.values().next().value;
+            if (oldest !== undefined) {
+                this.seen.delete(oldest);
+                if (oldest > this.seenFloor) this.seenFloor = oldest;
+            }
+        }
         if (event.name === 'operationCompleted') this.complete(event.payload.operation);
         this.observe(event);
         for (const listener of [...this.listeners]) listener(event);
@@ -151,6 +164,7 @@ export class SessionEvents {
         this.listeners.clear();
         this.operations.clear();
         this.seen.clear();
+        this.seenFloor = 0;
         this.early = [];
     }
 }

@@ -92,6 +92,9 @@ export class Bridge {
 
     private _readyPromise?: Promise<void>;
     private _readyResolve?: () => void;
+    private _readyReject?: (error: Error) => void;
+    private _availabilityExhausted = false;
+    private _exhaustedError?: Error;
 
     /**
      * Instrumentation hook installed via
@@ -183,9 +186,17 @@ export class Bridge {
      */
     private checkAvailability(): void {
         if (this.nativeFb2k) return;
-        if (typeof window === 'undefined') return;
+        if (typeof window === 'undefined') {
+            this._availabilityExhausted = true;
+            this._exhaustedError = new Error('No foobar2000 WebView2 host is available');
+            return;
+        }
         const w = window as Window & { chrome?: { webview?: unknown } };
-        if (!w.chrome?.webview) return;
+        if (!w.chrome?.webview) {
+            this._availabilityExhausted = true;
+            this._exhaustedError = new Error('No foobar2000 WebView2 host is available');
+            return;
+        }
 
         let attempts = 0;
         const maxAttempts = 50;
@@ -193,11 +204,20 @@ export class Bridge {
             this.nativeFb2k = this.getNativeFb2k();
             if (this.nativeFb2k) {
                 this._isAvailable = true;
+                this._availabilityExhausted = false;
+                this._exhaustedError = undefined;
                 if (this._readyResolve) this._readyResolve();
                 return;
             }
             if (++attempts < maxAttempts) {
                 setTimeout(poll, 100);
+            } else {
+                const timeoutError = new Error('foobar2000 WebView2 bridge did not become ready within 5000ms');
+                this._availabilityExhausted = true;
+                this._exhaustedError = timeoutError;
+                if (this._readyReject) {
+                    this._readyReject(timeoutError);
+                }
             }
         };
         setTimeout(poll, 100);
@@ -208,19 +228,29 @@ export class Bridge {
      * `fb.isAvailable()` on the runtime aggregate object.
      */
     get isAvailable(): boolean {
+        if (!this._isAvailable && this.getNativeFb2k()) {
+            this._isAvailable = true;
+        }
         return this._isAvailable;
     }
 
     /**
-     * Resolve as soon as the native bridge is available. If the SDK never detects
-     * the bridge, the promise remains pending. Use `fb.isAvailable()` before
-     * calling host methods in a browser preview.
+     * Resolve as soon as the native bridge is available (immediately or via
+     * late injection), or reject if no WebView2 host is present or polling
+     * times out. Use `fb.isAvailable()` before calling host methods in a
+     * browser preview.
      */
     ready(): Promise<void> {
-        if (this._isAvailable) return Promise.resolve();
+        if (this.isAvailable) {
+            return Promise.resolve();
+        }
+        if (this._availabilityExhausted) {
+            return Promise.reject(this._exhaustedError ?? new Error('No foobar2000 WebView2 host is available'));
+        }
         if (!this._readyPromise) {
-            this._readyPromise = new Promise<void>((resolve) => {
+            this._readyPromise = new Promise<void>((resolve, reject) => {
                 this._readyResolve = resolve;
+                this._readyReject = reject;
             });
         }
         return this._readyPromise;

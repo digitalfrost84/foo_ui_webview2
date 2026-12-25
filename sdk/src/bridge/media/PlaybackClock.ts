@@ -122,6 +122,7 @@ export class PlaybackClock {
     private anchor: Anchor;
     // Host time of the newest update applied; older ones arriving late are dropped.
     private newestHostTime = Number.NEGATIVE_INFINITY;
+    private lastWallNow: number;
     private seekGuardUntil = Number.NEGATIVE_INFINITY;
     // Set when a new track starts: its first update replaces the estimate.
     private replaceNext = true;
@@ -141,6 +142,7 @@ export class PlaybackClock {
         this.resyncThreshold = options.resyncThresholdSeconds ?? DEFAULT_RESYNC_THRESHOLD_SECONDS;
         this.now = options.now ?? Date.now;
         this.monotonicNow = options.monotonicNow ?? defaultMonotonicNow;
+        this.lastWallNow = this.now();
         this.anchor = { position: 0, at: this.monotonicNow() };
         // Subscribe before the first read, so nothing sent while it is pending is missed.
         this.unsubscribers.push(
@@ -297,7 +299,7 @@ export class PlaybackClock {
         if (at === null || !this.isNewest(payload.hostTime)) return;
         const error = payload.position - this.position(at);
         const disagrees = Math.abs(error) > this.resyncThreshold;
-        if (disagrees && typeof payload.hostTime === 'number' && payload.hostTime < this.seekGuardUntil) return;
+        if (disagrees && at < this.seekGuardUntil) return;
         if (this.replaceNext || this.currentState !== 'playing' || disagrees) {
             const jumped = !this.replaceNext && disagrees && this.currentState === 'playing';
             this.place(payload.position, at);
@@ -310,7 +312,8 @@ export class PlaybackClock {
     private onSeeked(payload: PlaybackSeekedPayload): void {
         const at = this.readAt(payload.hostTime, true) ?? this.monotonicNow();
         this.isNewest(payload.hostTime);
-        this.seekGuardUntil = (typeof payload.hostTime === 'number' ? payload.hostTime : this.now()) + SEEK_GUARD_MS;
+        // Guard on the monotonic clock so NTP backward steps cannot extend or collapse the window.
+        this.seekGuardUntil = at + SEEK_GUARD_MS;
         this.place(payload.position, at);
         this.emit('seek');
     }
@@ -354,9 +357,21 @@ export class PlaybackClock {
 
     /** Whether `hostTime` is not older than the newest applied update; records it when so. */
     private isNewest(hostTime: unknown): boolean {
+        const wallNow = this.now();
+        if (
+            wallNow < this.lastWallNow - CLOCK_TOLERANCE_MS ||
+            this.newestHostTime > wallNow + CLOCK_TOLERANCE_MS
+        ) {
+            // System wall clock stepped backward: clear stale high-water mark.
+            this.newestHostTime = Number.NEGATIVE_INFINITY;
+        }
+        this.lastWallNow = wallNow;
         if (typeof hostTime !== 'number' || !Number.isFinite(hostTime)) return true;
         if (hostTime < this.newestHostTime) return false;
-        this.newestHostTime = hostTime;
+        // Do not record a pre-step hostTime that sits ahead of the current wall clock.
+        if (hostTime <= wallNow + CLOCK_TOLERANCE_MS) {
+            this.newestHostTime = hostTime;
+        }
         return true;
     }
 
