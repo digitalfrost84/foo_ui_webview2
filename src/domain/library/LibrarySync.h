@@ -16,6 +16,9 @@ void OnLibraryLoaded();
 // 载入完成之前为假。回调据此跳过载入批，不为整库算 handle。
 bool Recording();
 
+// 载入完成后（含 on_quit 之后的晚到关机回调）为真，使关机期间的库变更能重开持久化 sessionOpen。
+bool AcceptingCallbacks();
+
 // 一次增、删、改回调带来的曲目 handle。
 void OnItems(const std::vector<std::string>& handles, bool removed);
 

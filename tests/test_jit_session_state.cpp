@@ -124,3 +124,15 @@ TEST(JitSessionState, AReleasedSessionDoesNotAcquirePlaybackSubmission) {
     state.PlaybackSubmitted(1);
     EXPECT_FALSE(state.CurrentPlaybackSubmitted());
 }
+
+TEST(JitSessionState, BindOpSerialBoundsHistoryWhilePreservingActiveEntries) {
+    auto state = Running();  // current->serial == 1
+    state.BindOpSerial(1, "op-current");
+    for (std::uint64_t s = 2; s <= 300; ++s) {
+        state.current->serial = s;  // advance current so older serials become evictable
+        state.BindOpSerial(s, "op-" + std::to_string(s));
+    }
+    EXPECT_LE(state.opBySerial.size(), session::Session::kMaxOpBySerial);
+    EXPECT_TRUE(state.opBySerial.contains(300));
+    EXPECT_FALSE(state.opBySerial.contains(2));
+}

@@ -292,3 +292,31 @@ TEST(WaveformTaskQueue, WithOneSlotJobsRunStrictlyOneAfterAnother) {
     EXPECT_EQ(q.ActiveCount(), 1u);
     EXPECT_EQ(q.QueuedCount(), 0u);
 }
+
+TEST(WaveformTaskQueue, TwoPhaseFinishHoldsConcurrencyOneSlotUntilCompleteFinish) {
+    WaveformTaskQueue q(1);
+    const auto a = q.Submit("a", MakeWaiter("t1"));
+    const auto b = q.Submit("b", MakeWaiter("t2"));
+    ASSERT_EQ(a.start, std::vector<std::uint64_t>{a.jobId});
+    ASSERT_TRUE(b.start.empty());
+
+    const auto begun = q.BeginFinish(a.jobId, JobOutcome::Succeeded);
+    EXPECT_TRUE(begun.writeCache);
+    EXPECT_EQ(TaskIds(begun.notify), std::vector<std::string>{"t1"});
+    EXPECT_TRUE(begun.start.empty());
+    EXPECT_EQ(q.ActiveCount(), 1u);
+
+    // A reentrant same-key Submit during STA COM delivery must queue behind the held slot.
+    const auto reentrant = q.Submit("a", MakeWaiter("t3"));
+    EXPECT_FALSE(reentrant.merged);
+    EXPECT_NE(reentrant.jobId, a.jobId);
+    EXPECT_TRUE(reentrant.start.empty());
+    EXPECT_EQ(q.ActiveCount(), 1u);
+    EXPECT_EQ(q.QueuedCount(), 2u);
+
+    const auto nextStart = q.CompleteFinish(a.jobId);
+    EXPECT_FALSE(q.HasJob(a.jobId));
+    EXPECT_EQ(nextStart, std::vector<std::uint64_t>{b.jobId});
+    EXPECT_EQ(q.ActiveCount(), 1u);
+    EXPECT_EQ(q.QueuedCount(), 1u);
+}

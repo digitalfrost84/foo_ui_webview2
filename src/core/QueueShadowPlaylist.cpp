@@ -89,7 +89,7 @@ void QueueManager::InstallPlaylistLock(size_t playlistIndex) {
     }
 }
 
-void QueueManager::ActivatePlaybackOnShadow(size_t playlistIndex, size_t row) {
+bool QueueManager::ActivatePlaybackOnShadow(size_t playlistIndex, size_t row) {
     auto plm = playlist_manager::get();
 
     plm->set_active_playlist(playlistIndex);
@@ -108,11 +108,12 @@ void QueueManager::ActivatePlaybackOnShadow(size_t playlistIndex, size_t row) {
             MarkNativeSubmitted(m_rows.At(row).entry);
         }
     }
+    bool started = false;
     if (queued.get_count() == 0) {
-        plm->playlist_execute_default_action(playlistIndex, row);
+        started = plm->playlist_execute_default_action(playlistIndex, row);
     } else {
         QueueBroadcastSuppressor suppressor("unknown");
-        plm->playlist_execute_default_action(playlistIndex, row);
+        started = plm->playlist_execute_default_action(playlistIndex, row);
         if (plm->queue_get_count() != queued.get_count()) {
             plm->queue_flush();
             // Same rule as queue.setContents: an item keeps its playlist coordinates when it had
@@ -129,9 +130,10 @@ void QueueManager::ActivatePlaybackOnShadow(size_t playlistIndex, size_t row) {
     }
 
     // A stop or clear meanwhile keeps the queue idle.
-    if (m_state.load() != State::Idle) {
+    if (started && m_state.load() != State::Idle) {
         m_state = State::Active;
     }
+    return started;
 }
 
 //==============================================================================

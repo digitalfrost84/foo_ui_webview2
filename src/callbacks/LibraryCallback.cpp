@@ -35,7 +35,7 @@ void FillItemsPayload(P& payload, metadb_handle_list_cref items) {
 // Advances the library.getChanges revision. Skipped until the library has loaded:
 // those callbacks list the whole library as foobar2000 reads its database.
 void RecordForSync(metadb_handle_list_cref items, bool removed) {
-    if (!library_sync::Recording()) return;
+    if (!library_sync::AcceptingCallbacks()) return;
     std::vector<std::string> handles;
     handles.reserve(items.get_count());
     for (size_t i = 0; i < items.get_count(); ++i) {

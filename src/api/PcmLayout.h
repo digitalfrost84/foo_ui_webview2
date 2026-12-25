@@ -161,6 +161,7 @@ constexpr std::uint64_t InterleavedSampleOffset(std::uint32_t channels, std::uin
 // Ring slot of the frame `distance` frames back from the newest one: distance 1
 // is the newest frame, distance capacityFrames the oldest still in the ring.
 constexpr std::uint32_t RingSlotBack(std::uint32_t writeSlot, std::uint32_t capacityFrames, std::uint32_t distance) {
+    if (capacityFrames == 0) return 0;
     return static_cast<std::uint32_t>(
         (static_cast<std::uint64_t>(writeSlot) + capacityFrames - distance % capacityFrames) % capacityFrames);
 }
@@ -207,10 +208,16 @@ inline double OneShotBufferBytes(double startSeconds, double endSeconds, std::ui
 }
 
 // Frames for `bufferSeconds` of audio, reduced so that the whole buffer stays
-// within kRingLimitBytes. Never 0 for a valid format.
+// within kRingLimitBytes. Returns 0 when the format cannot fit even 1 frame.
 inline std::uint32_t RingCapacityFrames(double bufferSeconds, std::uint32_t sampleRate, std::uint32_t channels) {
-    const std::uint64_t wanted = static_cast<std::uint64_t>(std::ceil(std::max(0.0, bufferSeconds) * sampleRate));
     const std::uint64_t limit = CapacityFramesFor(kRingLimitBytes, channels);
+    if (limit == 0) return 0;
+    if (std::isnan(bufferSeconds) || bufferSeconds <= 0.0) return 1;
+    if (!std::isfinite(bufferSeconds)) return static_cast<std::uint32_t>(limit);
+    const double raw = std::ceil(bufferSeconds * static_cast<double>(sampleRate));
+    const std::uint64_t wanted = (!std::isfinite(raw) || raw >= static_cast<double>(limit))
+        ? limit
+        : static_cast<std::uint64_t>(raw);
     return static_cast<std::uint32_t>(std::max<std::uint64_t>(1, std::min(wanted, limit)));
 }
 

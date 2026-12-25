@@ -503,6 +503,20 @@ bool QueueManager::OwnsPlaylist(size_t index) const {
     return !guid.empty() && g_terminalLocks.contains(guid);
 }
 
+void QueueManager::ReleaseNativeRestoreLocks() {
+    try {
+        auto manager = playlist_manager::get();
+        for (auto& [guid, lock] : g_terminalLocks) {
+            const size_t index = FindList(guid);
+            if (index != pfc::infinite_size && lock.is_valid()) {
+                manager->playlist_lock_uninstall(index, lock);
+            }
+            lock.release();
+        }
+    } catch (...) {}
+    g_terminalLocks.clear();
+}
+
 api::Result<js::AdoptNativeResult> QueueManager::SessionAdoptNative(const js::AdoptNativeParams& params,
                                                                    const CallerContext& caller) {
     SessionEventScope flush{*this};
@@ -662,10 +676,17 @@ void QueueManager::QueueNativeTicket(jit_shadow::EntrySerial entry) {
     manager->queue_add_item_playlist(shadow, first);
     std::lock_guard<std::mutex> lock(m_mutex);
     m_nativeTicket = NativeTicket{handle, first, occurrenceId};
-    if (!occurrenceId.empty() && m_native && m_native->ledger.Queue(occurrenceId)) SyncNativeSummary();
+    if (!occurrenceId.empty() && m_native && m_native->ledger.Queue(occurrenceId)) {
+        SyncNativeSummary();
+        // Keep client contextRevision in sync when ledger advances after PublishState.
+        if (m_protocol) {
+            ++m_protocol->revision;
+            m_protocol->PublishState();
+        }
+    }
 }
 
-void QueueManager::WithdrawNativeTicket() {
+void QueueManager::WithdrawNativeTicket(bool submitIfMissing, bool publishIfChanged) {
     std::optional<NativeTicket> ticket;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -685,12 +706,20 @@ void QueueManager::WithdrawNativeTicket() {
         }
     }
     if (ticket->occurrenceId.empty()) return;
-    // 撤回成功的出现回到 pending；队列项已不在说明原生取走了它，起播确认之前不能当作未播。
+    // 撤回成功的出现回到 pending；外部切歌等已清空原生队列的路径也按未播回到 pending，
+    // 仅在仍由原生接管推进时把缺失队列项视为已交给播放器。
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_native) return;
-    const bool changed = withdrawn ? m_native->ledger.WithdrawQueued(ticket->occurrenceId)
-                                   : m_native->ledger.Submit(ticket->occurrenceId);
-    if (changed) SyncNativeSummary();
+    const bool changed = (withdrawn || !submitIfMissing)
+        ? m_native->ledger.WithdrawQueued(ticket->occurrenceId)
+        : m_native->ledger.Submit(ticket->occurrenceId);
+    if (changed) {
+        SyncNativeSummary();
+        if (publishIfChanged && m_protocol) {
+            ++m_protocol->revision;
+            m_protocol->PublishState();
+        }
+    }
 }
 
 std::optional<api::Failure> QueueManager::RestoreNativeContext(bool detach) {
@@ -790,7 +819,12 @@ std::optional<api::Failure> QueueManager::RestoreNativeContext(bool detach) {
     // 行号已在上面与来源行数比过，32 位下的收窄不会截断。
     if (plan->sourceRow) manager->queue_add_item_playlist(source, static_cast<size_t>(*plan->sourceRow));
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_native) m_native->ledger.FinishRestore(*plan);
+    if (m_native && !m_native->ledger.FinishRestore(*plan)) {
+        m_native->ledger.Conflict();
+        SyncNativeSummary();
+        return api::Fail("Failed to finalize native context restore", ApiErrorCode::CONFLICT,
+                         {{"details", {{"reason", "ledgerChanged"}, {"contextId", contextId}}}});
+    }
     SyncNativeSummary();
     return std::nullopt;
 }
@@ -854,7 +888,13 @@ void QueueManager::MarkNativeSubmitted(jit_shadow::EntrySerial entry) {
     if (ref.empty()) return;
     if (const auto* occurrence = m_native->ledger.OccurrenceOfRef(ref)) {
         const std::string id = occurrence->id;
-        if (m_native->ledger.Submit(id)) SyncNativeSummary();
+        if (m_native->ledger.Submit(id)) {
+            SyncNativeSummary();
+            if (m_protocol) {
+                ++m_protocol->revision;
+                m_protocol->PublishState();
+            }
+        }
     }
 }
 
@@ -863,10 +903,16 @@ void QueueManager::StartNativeEntry(const metadb_handle_ptr& handle, const std::
         auto plm = playlist_manager::get();
         const int order = static_cast<int>(plm->playback_order_get_active());
         const size_t active = plm->get_active_playlist();
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_state.load() == State::Idle) {
-            m_savedPlaybackOrder = order;
-            m_savedActivePlaylist = active;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_state.load() == State::Idle) {
+                m_savedPlaybackOrder = order;
+                m_savedActivePlaylist = active;
+            }
+        }
+        // Force Default playback order (0) outside m_mutex so shadow [current, next] advances gaplessly.
+        if (order != 0) {
+            plm->playback_order_set_active(0);
         }
     }
     jit_shadow::EntrySerial entry;

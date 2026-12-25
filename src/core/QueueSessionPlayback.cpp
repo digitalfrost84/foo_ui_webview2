@@ -12,7 +12,7 @@ void QueueManager::BindSessionEntry(jit_shadow::EntrySerial entry, jit_shadow::S
     auto& target = slot == jit_shadow::Slot::Current ? m_protocol->current : m_protocol->next;
     if (!target) return;
     target->serial = entry;
-    m_protocol->opBySerial[entry] = target->operationId;
+    m_protocol->BindOpSerial(entry, target->operationId);
 }
 
 bool QueueManager::SessionOwnsEntry(jit_shadow::EntrySerial entry) const {
@@ -88,8 +88,9 @@ bool QueueManager::ReportSessionAdd(jit_shadow::EntrySerial entry, bool added, c
             std::lock_guard<std::mutex> lock(m_mutex);
             row = m_rows.FirstRowOf(entry);
         }
-        if (row != jit_shadow::kNoRow) ActivatePlaybackOnShadow(playlistIndex, row);
-        else SessionPlaybackExternal();
+        if (row == jit_shadow::kNoRow || !ActivatePlaybackOnShadow(playlistIndex, row)) {
+            SessionPlaybackExternal();
+        }
     }
     return true;
 }
@@ -108,6 +109,10 @@ void QueueManager::SessionTrackStarted(jit_shadow::Attribution attribution) {
     if (!session.current) return;
     auto& current = *session.current;
     if (current.serial != m_currentEntry && (!session.next || session.next->serial != m_currentEntry)) return;
+    // Do not silently re-activate a stopped session whose native context was already restored.
+    if (session.phase == "stopped" && m_native && m_native->ledger.GetStatus() == jit_native::Status::Restored) {
+        return;
+    }
     ++session.revision;
     if (current.serial != m_currentEntry) {
         session.FinishOperation(current.operationId, jit_session::OpStatus::Superseded, "advanced");
@@ -162,7 +167,24 @@ void QueueManager::SessionPlaybackExternal() {
 
 bool QueueManager::SessionPlaybackStopped(play_control::t_stop_reason reason) {
     SessionEventScope flush{*this};
+    bool stopAfterCurrent = false;
+    if (reason == play_control::stop_reason_eof) {
+        try {
+            config_object::g_get_data_bool(standard_config_objects::bool_playlist_stop_after_current, stopAfterCurrent);
+        } catch (...) {}
+        if (!stopAfterCurrent) {
+            if (const auto& last = jit_native::NativeObserver().LastSettings(); last && last->stopAfterCurrent) {
+                stopAfterCurrent = true;
+            }
+        }
+    }
+
     bool restore = false;
+    bool withdrawNonUserTicket = false;
+    bool startReadyNext = false;
+    std::string readySessionId;
+    std::string readyAttemptId;
+    jit_shadow::EntrySerial readySerial = 0;
     std::optional<Recheck> recheck;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -180,6 +202,13 @@ bool QueueManager::SessionPlaybackStopped(play_control::t_stop_reason reason) {
         if (reason == play_control::stop_reason_eof) {
             if (session.current->status == "preparing") {
                 session.FinishOperation(session.current->operationId, jit_session::OpStatus::Failed, "playbackEndedBeforeStart");
+                // Transition Submitted manual occurrence to Indeterminate so restore ledger doesn't stay stuck (BUG-7).
+                if (!session.current->nativeRef.empty() && m_native) {
+                    if (const auto* occ = m_native->ledger.OccurrenceOfRef(session.current->nativeRef);
+                        occ && m_native->ledger.Indeterminate(occ->id)) {
+                        SyncNativeSummary();
+                    }
+                }
             }
             const auto outcome = jit_session::ClassifyStop(jit_session::StopKind::EndOfFile,
                                                            session.position.value_or(0), session.duration.value_or(0));
@@ -188,8 +217,45 @@ bool QueueManager::SessionPlaybackStopped(play_control::t_stop_reason reason) {
                 const auto& ended = *session.current;
                 recheck = Recheck{session.id, ended.attemptId, ended.id, ended.location, ended.serial};
             }
-            m_state = session.endOfQueue ? State::Exhausted : State::WaitingNext;
-            session.RequestNext();
+            if (stopAfterCurrent) {
+                session.phase = "stopped";
+                session.phaseReason = "user";
+                session.SupersedePending("stopAfterCurrent");
+                if (!session.nextReady) session.next.reset();
+                session.ClearRequest();
+                m_generations.EndSession();
+                m_state = State::Idle;
+                restore = true;
+            } else if (!HasPendingAttributionLocked() && session.next && session.nextReady && !m_rows.IsStale()) {
+                // If next is already buffered & ready, defer activation to fb2k::inMainThread
+                // (never start playback synchronously inside play_callback::on_playback_stop).
+                const size_t nextRow = m_rows.FirstRowOf(session.next->serial);
+                const size_t nextPlaylistIndex = m_shadowPlaylistIndex.load();
+                if (nextRow != jit_shadow::kNoRow && nextPlaylistIndex != pfc::infinite_size) {
+                    readySessionId = session.id;
+                    readyAttemptId = protocol::NewId();
+                    readySerial = session.next->serial;
+                    session.current = std::move(session.next);
+                    session.next.reset();
+                    session.current->attemptId = readyAttemptId;
+                    session.current->status = "preparing";
+                    session.current->execution = protocol::ExecutionStage::Submitted;
+                    session.nextReady = false;
+                    session.position.reset();
+                    session.duration.reset();
+                    m_currentEntry = readySerial;
+                    m_nextEntry = 0;
+                    m_currentTrackId = session.current->id;
+                    m_currentTitle = session.current->title;
+                    m_nextTrackId.clear();
+                    m_nextTitle.clear();
+                    startReadyNext = true;
+                }
+            }
+            if (!stopAfterCurrent && !startReadyNext) {
+                m_state = session.endOfQueue ? State::Exhausted : State::WaitingNext;
+                session.RequestNext();
+            }
         } else {
             const bool user = reason == play_control::stop_reason_user;
             session.phase = "stopped";
@@ -201,22 +267,76 @@ bool QueueManager::SessionPlaybackStopped(play_control::t_stop_reason reason) {
             m_generations.EndSession();
             m_state = State::Idle;
             restore = user;
+            withdrawNonUserTicket = !user;
         }
         session.PublishState();
+    }
+    if (withdrawNonUserTicket) {
+        WithdrawNativeTicket(/*submitIfMissing=*/false, /*publishIfChanged=*/false);
+    }
+    if (startReadyNext) {
+        fb2k::inMainThread([this, readySessionId, readyAttemptId, readySerial]() {
+            SessionEventScope deferredFlush{*this};
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_protocol || m_protocol->id != readySessionId || m_protocol->phase != "active" ||
+                    !m_protocol->current || m_protocol->current->attemptId != readyAttemptId ||
+                    m_protocol->current->status != "preparing") {
+                    return;
+                }
+            }
+            bool activated = false;
+            try {
+                WithdrawNativeTicket();
+                const size_t playlistIndex = m_shadowPlaylistIndex.load();
+                size_t row = jit_shadow::kNoRow;
+                if (playlistIndex < playlist_manager::get()->get_playlist_count() && VerifyRows(playlistIndex)) {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    row = m_rows.FirstRowOf(readySerial);
+                }
+                if (row != jit_shadow::kNoRow) {
+                    activated = ActivatePlaybackOnShadow(playlistIndex, row);
+                }
+            } catch (...) {
+                activated = false;
+            }
+            if (!activated) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_protocol && m_protocol->id == readySessionId && m_protocol->phase == "active" &&
+                    m_protocol->current && m_protocol->current->attemptId == readyAttemptId &&
+                    m_protocol->current->status == "preparing") {
+                    ++m_protocol->revision;
+                    if (!m_protocol->current->nativeRef.empty() && m_native) {
+                        if (const auto* occ = m_native->ledger.OccurrenceOfRef(m_protocol->current->nativeRef);
+                            occ && m_native->ledger.Indeterminate(occ->id)) {
+                            SyncNativeSummary();
+                        }
+                    }
+                    m_protocol->EndCurrent("unknown");
+                    m_state = m_protocol->endOfQueue ? State::Exhausted : State::WaitingNext;
+                    m_protocol->RequestNext();
+                    m_protocol->PublishState();
+                }
+            }
+        });
     }
     if (recheck) RecheckAttempt(*recheck);
     if (restore) {
         RestoreUserContext();
         // 用户停止：在回调之外的主线程步骤里交还未来的出现，绝不起播。
         fb2k::inMainThread([this] {
-            SessionEventScope flush{*this};
+            SessionEventScope deferredFlush{*this};
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (!m_protocol || m_protocol->phase != "stopped" || !NativeOpen()) return;
             }
-            RestoreNativeContext(false);
+            const auto restoreFailure = RestoreNativeContext(false);
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_protocol) {
+                if (!restoreFailure) {
+                    m_protocol->next.reset();
+                    m_protocol->nextReady = false;
+                }
                 ++m_protocol->revision;
                 m_protocol->PublishState();
             }

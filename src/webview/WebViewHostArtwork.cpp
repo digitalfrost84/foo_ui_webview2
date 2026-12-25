@@ -19,6 +19,7 @@
 #include <objidl.h>
 #include <vector>
 #include <functional>  // std::hash for ETag generation
+#include <limits>
 #include <unordered_map>  // scaled artwork cache
 #include <mutex>
 
@@ -100,8 +101,7 @@ static ArtworkLookup ResolveArtworkLookup(const std::string& path, const std::st
     char etagBuffer[32];
     snprintf(etagBuffer, sizeof(etagBuffer), "\"%zx\"", contentHash);
     lookup.etag = etagBuffer;
-    lookup.negCacheKey =
-        type + ":" + (lookup.sourcePaths.empty() ? path : lookup.sourcePaths[0]);
+    lookup.negCacheKey = BuildScaledArtworkCacheKey(path, type, 1, lookup.sourcePaths);
     if (maxSize > 0) {
         lookup.cacheKey = BuildScaledArtworkCacheKey(path, type, maxSize, lookup.sourcePaths);
     }
@@ -158,7 +158,7 @@ static std::optional<artwork_worker::ArtworkResult> PrepareArtworkOnWorker(
         if (const auto hit = s_scaledArtworkCache.Get(
                 lookup.cacheKey, lookup.fingerprint, std::chrono::steady_clock::now())) {
             answered.statusCode = 200;
-            answered.bytes = *hit->bytes;
+            answered.sharedBytes = hit->bytes;
             answered.mime = hit->mimeType;
             return answered;
         }
@@ -241,6 +241,13 @@ void WebViewHost::SetupCustomProtocol() {
     hr = webview_->add_WebResourceRequested(
         Callback<ICoreWebView2WebResourceRequestedEventHandler>(
             [this](ICoreWebView2* /*sender*/, ICoreWebView2WebResourceRequestedEventArgs* args) {
+                std::optional<artwork_request::RequestCapture> lifecycleCapture;
+                auto completeLifecycle = [&]() {
+                    if (lifecycleCapture.has_value()) {
+                        artworkLifecycle_.Complete(*lifecycleCapture);
+                        lifecycleCapture.reset();
+                    }
+                };
                 // 纵深防御：顶层 catch-all，防止 bad_alloc/length_error 等异常逃逸 COM 回调边界触发 terminate()。
                 try {
                 wil::com_ptr<ICoreWebView2WebResourceRequest> request;
@@ -316,7 +323,7 @@ void WebViewHost::SetupCustomProtocol() {
                 const std::string& pathUtf8 = parsed.request.path;
                 const std::string& artworkType = parsed.request.type;
                 const int maxSize = parsed.request.maxSize;
-                const auto lifecycleCapture = artworkLifecycle_.CaptureRequest();
+                lifecycleCapture = artworkLifecycle_.CaptureRequest();
                 if (!lifecycleCapture.has_value()) {
                     return S_OK;
                 }
@@ -333,7 +340,7 @@ void WebViewHost::SetupCustomProtocol() {
                 if (!PathSecurity::Instance().ValidateMediaAccess(pathWide, permissionError)) {
                     instrumentation.SetPermissionResult("denied");
                     instrumentation.Complete("denied", "permission-denied");
-                    artworkLifecycle_.Complete(*lifecycleCapture);
+                    completeLifecycle();
                     wil::com_ptr<ICoreWebView2WebResourceResponse> response;
                     if (SUCCEEDED(environment_->CreateWebResourceResponse(
                             nullptr, 403, L"Forbidden", L"Access-Control-Allow-Origin: *\r\n",
@@ -405,10 +412,13 @@ void WebViewHost::SetupCustomProtocol() {
                         }
 
                         wil::com_ptr<ICoreWebView2WebResourceResponse> response;
-                        if (result.statusCode == 200 && !result.bytes.empty()) {
-                            // One shared buffer feeds both the cache entry and the response stream.
-                            auto sharedBytes = std::make_shared<const std::vector<uint8_t>>(
+                        auto sharedBytes = result.sharedBytes;
+                        if (!sharedBytes && !result.bytes.empty()) {
+                            sharedBytes = std::make_shared<const std::vector<uint8_t>>(
                                 std::move(result.bytes));
+                        }
+                        if (result.statusCode == 200 && sharedBytes && !sharedBytes->empty() &&
+                            sharedBytes->size() <= (std::numeric_limits<UINT>::max)()) {
                             if (!result.cacheKey.empty()) {
                                 s_scaledArtworkCache.Put(
                                     result.cacheKey, sharedBytes, result.mime, result.fingerprint,
@@ -436,10 +446,11 @@ void WebViewHost::SetupCustomProtocol() {
                                 L"Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n",
                                 &response);
                         } else {
-                            // 503 (queue-full/cancelled) or 500
+                            // 415 (corrupt/oversized), 503 (queue-full/cancelled), or 500
                             const int sc = result.statusCode;
                             const wchar_t* reason = sc == 503
-                                ? L"Service Unavailable" : L"Internal Server Error";
+                                ? L"Service Unavailable"
+                                : (sc == 415 ? L"Unsupported Media Type" : L"Internal Server Error");
                             const std::wstring h5xx =
                                 sc == 503
                                 ? L"Retry-After: 5\r\nAccess-Control-Allow-Origin: *\r\n"
@@ -457,6 +468,7 @@ void WebViewHost::SetupCustomProtocol() {
 
                     if (artworkWorkerQueue_ &&
                         artworkWorkerQueue_->Submit(std::move(workItem))) {
+                        lifecycleCapture.reset();  // completion ownership transferred to worker
                         instrumentation.RecordExtractor();
                         instrumentation.Complete("async", "worker-queued");
                         return S_OK;  // deferral will be completed by worker
@@ -473,7 +485,7 @@ void WebViewHost::SetupCustomProtocol() {
                         args->put_Response(response503.get());
                     }
                     instrumentation.Complete("rejected", "worker-queue-full");
-                    artworkLifecycle_.Complete(*lifecycleCapture);
+                    completeLifecycle();
                     if (deferral) deferral->Complete();
                     return S_OK;
                 }
@@ -494,7 +506,7 @@ void WebViewHost::SetupCustomProtocol() {
                 // === Negative cache check (avoids extractor on known-missing artwork) ===
                 if (IsNegativeCacheHit(negCacheKey)) {
                     instrumentation.Complete("missing", "negative-cache-hit");
-                    artworkLifecycle_.Complete(*lifecycleCapture);
+                    completeLifecycle();
                     wil::com_ptr<ICoreWebView2WebResourceResponse> response;
                     if (SUCCEEDED(environment_->CreateWebResourceResponse(
                             nullptr, 404, L"Not Found",
@@ -524,7 +536,7 @@ void WebViewHost::SetupCustomProtocol() {
                                 LOG("Artwork 304 Not Modified (source-aware ETag)");
                             }
                             instrumentation.Complete("not-modified", "etag-match");
-                            artworkLifecycle_.Complete(*lifecycleCapture);
+                            completeLifecycle();
                             return S_OK;
                         }
                     }
@@ -534,7 +546,7 @@ void WebViewHost::SetupCustomProtocol() {
                 if (maxSize > 0 && TryRespondFromScaledCache(
                         environment_.get(), args, cacheKey, sourceFingerprint, etag)) {
                     instrumentation.Complete("success", "scaled-cache-hit");
-                    artworkLifecycle_.Complete(*lifecycleCapture);
+                    completeLifecycle();
                     return S_OK;
                 }
 
@@ -545,12 +557,25 @@ void WebViewHost::SetupCustomProtocol() {
                 if (!found || artwork.bytes.empty()) {
                     RecordNegativeCacheMiss(negCacheKey);
                     instrumentation.Complete("missing", "artwork-not-found");
-                    artworkLifecycle_.Complete(*lifecycleCapture);
+                    completeLifecycle();
                     wil::com_ptr<ICoreWebView2WebResourceResponse> response;
                     if (SUCCEEDED(environment_->CreateWebResourceResponse(
                             nullptr, 404, L"Not Found",
                             L"Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n",
                             &response))) {
+                        args->put_Response(response.get());
+                    }
+                    return S_OK;
+                }
+
+                if (artwork.bytes.size() > artwork_worker::kMaxArtworkSourceBytes ||
+                    artwork_worker::ExceedsSafeImageDimensions(artwork.bytes.data(), artwork.bytes.size())) {
+                    instrumentation.Complete("rejected", "unsafe-image-dimensions");
+                    completeLifecycle();
+                    wil::com_ptr<ICoreWebView2WebResourceResponse> response;
+                    if (SUCCEEDED(environment_->CreateWebResourceResponse(
+                            nullptr, 415, L"Unsupported Media Type",
+                            L"Access-Control-Allow-Origin: *\r\n", &response))) {
                         args->put_Response(response.get());
                     }
                     return S_OK;
@@ -594,10 +619,9 @@ void WebViewHost::SetupCustomProtocol() {
                 }
                 
                 // Build 200 response with artwork data
-                IStream* stream = SHCreateMemStream(
-                    finalData,
-                    static_cast<UINT>(finalSize)
-                );
+                IStream* stream = (finalSize <= (std::numeric_limits<UINT>::max)())
+                    ? SHCreateMemStream(finalData, static_cast<UINT>(finalSize))
+                    : nullptr;
                 if (stream) {
                     const std::wstring headers = ArtworkOkHeaders(finalMimeType, etag);
 
@@ -612,10 +636,11 @@ void WebViewHost::SetupCustomProtocol() {
                 }
 
                 instrumentation.Complete("success", "response-created");
-                artworkLifecycle_.Complete(*lifecycleCapture);
+                completeLifecycle();
                 
                 return S_OK;
                 } catch (...) {
+                    completeLifecycle();
                     wil::com_ptr<ICoreWebView2WebResourceResponse> response;
                     if (environment_ && SUCCEEDED(environment_->CreateWebResourceResponse(
                             nullptr, 500, L"Internal Server Error",

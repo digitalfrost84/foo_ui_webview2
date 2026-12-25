@@ -77,7 +77,11 @@ void QueueManager::RefreshSessionOwner() {
     std::optional<protocol::Document> owner;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_protocol && m_protocol->Expired(std::chrono::steady_clock::now())) m_protocol.reset();
+        if (m_protocol && m_protocol->Expired(std::chrono::steady_clock::now())) {
+            m_protocol.reset();
+            m_native.reset();
+            m_nativeTicket.reset();
+        }
         if (m_protocol && m_protocol->phase != "released") owner = m_protocol->owner;
     }
     if (!owner) return;

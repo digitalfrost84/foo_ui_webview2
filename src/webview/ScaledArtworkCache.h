@@ -87,7 +87,7 @@ public:
              std::string mimeType,
              std::string fingerprint,
              TimePoint now) {
-        if (!bytes || bytes->size() > limits_.maxBytes) {
+        if (limits_.maxEntries == 0 || !bytes || bytes->empty() || bytes->size() > limits_.maxBytes) {
             return;
         }
         const size_t incoming = bytes->size();
@@ -141,7 +141,8 @@ private:
 
         const auto fits = [&]() {
             return entries_.size() < limits_.maxEntries &&
-                   totalBytes_ + incomingBytes <= limits_.maxBytes;
+                   totalBytes_ <= limits_.maxBytes &&
+                   incomingBytes <= limits_.maxBytes - totalBytes_;
         };
         if (fits()) {
             return;
@@ -161,7 +162,7 @@ private:
         // is sized from the current population: at the entry-count trigger that
         // equals maxEntries / 5, while a byte-budget trigger on a sparsely filled
         // cache does not wipe most of it.
-        const size_t batch = std::max<size_t>(1, entries_.size() / 5);
+        const size_t batch = (std::max)(static_cast<size_t>(1), entries_.size() / 5);
         size_t evicted = 0;
         for (Map::iterator it : byAccess) {
             if (evicted >= batch && fits()) {
@@ -208,11 +209,19 @@ public:
     }
 
     void Record(const std::string& key, TimePoint now) {
+        if (maxEntries_ == 0) {
+            return;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         if (misses_.size() >= maxEntries_ && !misses_.contains(key)) {
             std::erase_if(misses_, [&](const auto& miss) { return now - miss.second >= ttl_; });
             if (misses_.size() >= maxEntries_) {
-                misses_.clear();
+                // Evict oldest miss entry instead of wiping the entire cache (avoids stampede).
+                auto oldest = std::min_element(misses_.begin(), misses_.end(),
+                    [](const auto& a, const auto& b) { return a.second < b.second; });
+                if (oldest != misses_.end()) {
+                    misses_.erase(oldest);
+                }
             }
         }
         misses_[key] = now;

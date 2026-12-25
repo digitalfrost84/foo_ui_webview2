@@ -39,6 +39,7 @@ void LibraryCache::Invalidate() {
 }
 
 void LibraryCache::InvalidateHookFields() {
+    std::unique_lock<std::shared_mutex> lock(m_mutex);
     ++m_generation;
 }
 
@@ -70,6 +71,7 @@ uint64_t LibraryCache::GetFileGeneration() const {
 }
 
 void LibraryCache::NoteKept() {
+    std::unique_lock<std::shared_mutex> lock(m_mutex);
     m_valid = true;
 }
 

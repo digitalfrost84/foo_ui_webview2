@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -137,6 +138,13 @@ public:
 
         const auto reason = TerminalReasonForLocked(capture);
         it->second.terminalReason = reason;
+        // Retain recent terminal entries for diagnostics/tests while preventing unbounded session growth.
+        completedOrder_.push_back(capture.requestId);
+        while (completedOrder_.size() > kMaxCompletedHistory) {
+            const auto oldestId = completedOrder_.front();
+            completedOrder_.pop_front();
+            requests_.erase(oldestId);
+        }
         return reason == TerminalReason::Completed
             ? CompletionResult::Accepted
             : CompletionResult::Stale;
@@ -254,7 +262,9 @@ private:
     bool alive_ = false;
     bool closing_ = false;
     std::array<TokenRegistrationState, kTokenKindCount> tokens_{};
+    static constexpr std::size_t kMaxCompletedHistory = 256;
     std::unordered_map<std::uint64_t, RequestState> requests_;
+    std::deque<std::uint64_t> completedOrder_;
 };
 
 }  // namespace artwork_request

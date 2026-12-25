@@ -24,6 +24,7 @@ WaveformTaskQueue::WaveformTaskQueue(std::size_t maxConcurrent)
 
 WaveformTaskQueue::SubmitResult WaveformTaskQueue::Submit(const std::string& decodeKey, Waiter waiter) {
     SubmitResult result;
+    if (closed_) return result;
     const std::string taskId = waiter.taskId;
     auto open = openByKey_.find(decodeKey);
     if (open != openByKey_.end()) {
@@ -66,20 +67,35 @@ WaveformTaskQueue::CancelResult WaveformTaskQueue::Cancel(const std::string& tas
     return result;
 }
 
-WaveformTaskQueue::FinishResult WaveformTaskQueue::Finish(std::uint64_t jobId, JobOutcome outcome) {
+WaveformTaskQueue::FinishResult WaveformTaskQueue::BeginFinish(std::uint64_t jobId, JobOutcome outcome) {
     FinishResult result;
     auto it = jobs_.find(jobId);
     if (it == jobs_.end() || it->second.state == JobState::Queued) return result;
 
-    Job job = std::move(it->second);
-    jobs_.erase(it);
+    Job& job = it->second;
     auto open = openByKey_.find(job.key);
     if (open != openByKey_.end() && open->second == jobId) openByKey_.erase(open);
     for (const Waiter& w : job.waiters) jobByTask_.erase(w.taskId);
 
     result.writeCache = outcome == JobOutcome::Succeeded;
     result.notify = std::move(job.waiters);
-    result.start = Pump();
+    job.waiters.clear();
+    job.state = JobState::Aborting;
+    return result;
+}
+
+std::vector<std::uint64_t> WaveformTaskQueue::CompleteFinish(std::uint64_t jobId) {
+    auto it = jobs_.find(jobId);
+    if (it == jobs_.end() || it->second.state == JobState::Queued) return {};
+    jobs_.erase(it);
+    return Pump();
+}
+
+WaveformTaskQueue::FinishResult WaveformTaskQueue::Finish(std::uint64_t jobId, JobOutcome outcome) {
+    FinishResult result = BeginFinish(jobId, outcome);
+    if (HasJob(jobId) && StateOf(jobId) != JobState::Queued) {
+        result.start = CompleteFinish(jobId);
+    }
     return result;
 }
 

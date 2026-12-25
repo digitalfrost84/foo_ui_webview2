@@ -70,12 +70,30 @@ struct Session {
     std::optional<double> position;
     std::optional<double> duration;
     std::chrono::steady_clock::time_point releasedAt{};
+    static constexpr std::size_t kMaxOpBySerial = 256;
     jit_session::RequestLog requests;
     jit_session::OperationLog operations;
     std::unordered_map<std::uint64_t, std::string> opBySerial;
+    std::deque<std::uint64_t> opSerialOrder;
     std::deque<Delivery> events;
     // 原生上下文的摘要，由 QueueManager 在上下文变化时同步
     std::optional<api::jitSession::JitNativeContextSummary> nativeContext;
+
+    void BindOpSerial(std::uint64_t serial, std::string operationId) {
+        const bool existed = opBySerial.contains(serial);
+        opBySerial[serial] = std::move(operationId);
+        if (!existed) {
+            opSerialOrder.push_back(serial);
+        }
+        while (opSerialOrder.size() > kMaxOpBySerial) {
+            const std::uint64_t oldest = opSerialOrder.front();
+            if ((current && current->serial == oldest) || (next && next->serial == oldest)) {
+                break;
+            }
+            opSerialOrder.pop_front();
+            opBySerial.erase(oldest);
+        }
+    }
 
     bool Expired(std::chrono::steady_clock::time_point now) const {
         return phase == "released" && now - releasedAt >= std::chrono::minutes(10);

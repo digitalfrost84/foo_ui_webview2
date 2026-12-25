@@ -13,8 +13,12 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -28,10 +32,122 @@
 
 namespace artwork_worker {
 
+inline constexpr size_t kMaxArtworkSourceBytes = static_cast<size_t>(64) * 1024 * 1024;
+inline constexpr uint32_t kMaxArtworkSourceDimension = 16384;
+inline constexpr uint64_t kMaxArtworkSourcePixels = 64ull * 1024 * 1024;
+inline constexpr size_t kMaxUnresizedCacheBytes = static_cast<size_t>(2) * 1024 * 1024;
+inline constexpr size_t kMaxUnresizedFallbackBytes = static_cast<size_t>(16) * 1024 * 1024;
+
+// Header-level dimension check before WIC decode to reject crafted decompression-bomb images
+// (e.g. 30000x30000 PNG) without allocating multi-GiB WIC scanline buffers.
+inline bool ExceedsSafeImageDimensions(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || len > kMaxArtworkSourceBytes) return true;
+    const auto badDims = [](uint64_t w, uint64_t h) {
+        return w == 0 || h == 0 ||
+               w > kMaxArtworkSourceDimension || h > kMaxArtworkSourceDimension ||
+               w * h > kMaxArtworkSourcePixels;
+    };
+    const auto u16be = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(data[off]) << 8) | data[off + 1]);
+    };
+    const auto u32be = [&](size_t off) -> uint32_t {
+        return (static_cast<uint32_t>(data[off]) << 24) |
+               (static_cast<uint32_t>(data[off + 1]) << 16) |
+               (static_cast<uint32_t>(data[off + 2]) << 8) |
+               static_cast<uint32_t>(data[off + 3]);
+    };
+    const auto u16le = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(data[off] | (static_cast<uint16_t>(data[off + 1]) << 8));
+    };
+    const auto u32le = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(data[off]) |
+               (static_cast<uint32_t>(data[off + 1]) << 8) |
+               (static_cast<uint32_t>(data[off + 2]) << 16) |
+               (static_cast<uint32_t>(data[off + 3]) << 24);
+    };
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR
+    static constexpr uint8_t kPngSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (len >= 24 && std::memcmp(data, kPngSig, 8) == 0 && std::memcmp(data + 12, "IHDR", 4) == 0) {
+        return badDims(u32be(16), u32be(20));
+    }
+
+    // GIF: GIF87a / GIF89a
+    if (len >= 10 && (std::memcmp(data, "GIF87a", 6) == 0 || std::memcmp(data, "GIF89a", 6) == 0)) {
+        return badDims(u16le(6), u16le(8));
+    }
+
+    // BMP: 'B','M'
+    if (len >= 26 && data[0] == 'B' && data[1] == 'M') {
+        const uint32_t dibSize = u32le(14);
+        if (dibSize == 12) {
+            return badDims(u16le(18), u16le(20));
+        }
+        if (dibSize >= 40) {
+            const int64_t rawW = static_cast<int32_t>(u32le(18));
+            const int64_t rawH = static_cast<int32_t>(u32le(22));
+            if (rawW <= 0 || rawH == 0) return true;
+            const uint64_t absH = rawH < 0 ? static_cast<uint64_t>(-rawH) : static_cast<uint64_t>(rawH);
+            return badDims(static_cast<uint64_t>(rawW), absH);
+        }
+    }
+
+    // WebP: RIFF....WEBP
+    if (len >= 25 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) {
+        if (len >= 30 && std::memcmp(data + 12, "VP8 ", 4) == 0 &&
+            data[23] == 0x9D && data[24] == 0x01 && data[25] == 0x2A) {
+            return badDims(u16le(26) & 0x3FFFu, u16le(28) & 0x3FFFu);
+        }
+        if (std::memcmp(data + 12, "VP8L", 4) == 0 && data[20] == 0x2F) {
+            const uint32_t bits = u32le(21);
+            return badDims((bits & 0x3FFFu) + 1u, ((bits >> 14) & 0x3FFFu) + 1u);
+        }
+        if (len >= 30 && std::memcmp(data + 12, "VP8X", 4) == 0) {
+            const uint64_t w = (static_cast<uint64_t>(data[24]) |
+                                (static_cast<uint64_t>(data[25]) << 8) |
+                                (static_cast<uint64_t>(data[26]) << 16)) + 1ull;
+            const uint64_t h = (static_cast<uint64_t>(data[27]) |
+                                (static_cast<uint64_t>(data[28]) << 8) |
+                                (static_cast<uint64_t>(data[29]) << 16)) + 1ull;
+            return badDims(w, h);
+        }
+    }
+
+    // JPEG: FF D8 ... SOF markers
+    if (len >= 4 && data[0] == 0xFF && data[1] == 0xD8) {
+        size_t pos = 2;
+        while (pos + 1 < len) {
+            if (data[pos] != 0xFF) {
+                ++pos;
+                continue;
+            }
+            while (pos < len && data[pos] == 0xFF) {
+                ++pos;
+            }
+            if (pos >= len) break;
+            const uint8_t marker = data[pos++];
+            if (marker == 0xD9 || marker == 0xDA) break;  // EOI or SOS
+            if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+            if (pos + 2 > len) break;
+            const uint16_t segLen = u16be(pos);
+            if (segLen < 2 || pos + segLen > len) break;
+            const bool isSof = (marker >= 0xC0 && marker <= 0xCF) &&
+                               marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+            if (isSof && segLen >= 7) {
+                return badDims(u16be(pos + 5), u16be(pos + 3));
+            }
+            pos += segLen;
+        }
+    }
+
+    return false;
+}
+
 // Result produced by the worker; owner thread builds the WebView2 response.
 struct ArtworkResult {
     int statusCode = 500;
-    std::vector<uint8_t> bytes;  // non-empty only on 200
+    std::vector<uint8_t> bytes;  // legacy / single-caller buffer
+    std::shared_ptr<const std::vector<uint8_t>> sharedBytes;  // zero-copy across single-flight followers & cache hits
     std::string mime;
     std::string etag;
     bool is304 = false;
@@ -91,32 +207,76 @@ public:
         }
     }
 
-    // Returns false if queue is full (caller should respond 503).
+    static std::string FlightKeyFor(const WorkItem& item) {
+        if (item.flightKey.empty()) return {};
+        return item.flightKey + "#" + std::to_string(item.hostGen) + ":" + std::to_string(item.navGen);
+    }
+
+    // Returns false if queue is full and no older normal-lane item can be displaced (caller responds 503).
     // Call from owner thread only.
     bool Submit(WorkItem item) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_) {
-            return false;
+        std::vector<CompletionFn> evictedCompletions;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!running_) {
+                return false;
+            }
+
+            // single-flight keyed by (flightKey, hostGen, navGen) so a fresh post-navigation
+            // request can never attach to an aborted leader from a prior navigation.
+            constexpr size_t kMaxFollowersPerFlight = 64;
+            const std::string sfKey = FlightKeyFor(item);
+            if (!sfKey.empty()) {
+                auto fit = singleFlight_.find(sfKey);
+                if (fit != singleFlight_.end()) {
+                    if (fit->second.size() >= kMaxFollowersPerFlight) {
+                        return false;
+                    }
+                    fit->second.push_back(std::move(item.complete));
+                    return true;  // follower does not count against depth
+                }
+            }
+
+            if (lanes_[kNormal].queue.size() + lanes_[kSlow].queue.size() >= kMaxQueueDepth) {
+                if (lanes_[kNormal].queue.empty()) {
+                    return false;
+                }
+                // Displace the oldest queued normal-lane request (already scrolled off-screen)
+                // so the newest visible-viewport tile is never rejected with 503.
+                WorkItem oldest = std::move(lanes_[kNormal].queue.front());
+                lanes_[kNormal].queue.pop_front();
+                if (oldest.abort) {
+                    oldest.abort->abort();
+                }
+                if (oldest.complete) {
+                    evictedCompletions.push_back(std::move(oldest.complete));
+                }
+                const std::string oldSfKey = FlightKeyFor(oldest);
+                if (!oldSfKey.empty()) {
+                    auto oldFit = singleFlight_.find(oldSfKey);
+                    if (oldFit != singleFlight_.end()) {
+                        for (auto& fn : oldFit->second) {
+                            if (fn) evictedCompletions.push_back(std::move(fn));
+                        }
+                        singleFlight_.erase(oldFit);
+                    }
+                }
+            }
+
+            if (!sfKey.empty()) {
+                singleFlight_[sfKey] = {};  // register leader
+            }
+            lanes_[kNormal].queue.push_back(std::move(item));
+            PumpLocked(kNormal);
         }
 
-        // single-flight: same flightKey already in-flight / queued → add follower
-        if (!item.flightKey.empty()) {
-            auto fit = singleFlight_.find(item.flightKey);
-            if (fit != singleFlight_.end()) {
-                fit->second.push_back(std::move(item.complete));
-                return true;  // follower does not count against depth
+        if (!evictedCompletions.empty()) {
+            ArtworkResult displaced;
+            displaced.statusCode = 503;
+            for (auto& fn : evictedCompletions) {
+                PostCompletion(std::move(fn), displaced);
             }
         }
-
-        if (lanes_[kNormal].queue.size() + lanes_[kSlow].queue.size() >= kMaxQueueDepth) {
-            return false;
-        }
-
-        if (!item.flightKey.empty()) {
-            singleFlight_[item.flightKey] = {};  // register leader
-        }
-        lanes_[kNormal].queue.push_back(std::move(item));
-        PumpLocked(kNormal);
         return true;
     }
 
@@ -146,6 +306,7 @@ public:
         std::vector<CompletionFn> toComplete;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            running_ = false;
             for (Lane& lane : lanes_) {
                 for (auto& item : lane.queue) {
                     if (item.abort) {
@@ -153,12 +314,6 @@ public:
                     }
                     if (item.complete) {
                         toComplete.push_back(std::move(item.complete));
-                    }
-                    // Leader was registered in singleFlight_; drop it so Dispatch
-                    // for an already-popped in-flight leader does not re-complete
-                    // followers twice after we complete them here.
-                    if (!item.flightKey.empty()) {
-                        singleFlight_.erase(item.flightKey);
                     }
                 }
                 lane.queue.clear();
@@ -203,8 +358,16 @@ private:
             return;
         }
 
-        WorkItem item = std::move(lane.queue.front());
-        lane.queue.pop_front();
+        // Pop LIFO on the normal lane so the user's current visible viewport is serviced
+        // ahead of off-screen covers queued during rapid scrolling; keep FIFO on the slow lane.
+        WorkItem item = (laneIndex == kNormal)
+            ? std::move(lane.queue.back())
+            : std::move(lane.queue.front());
+        if (laneIndex == kNormal) {
+            lane.queue.pop_back();
+        } else {
+            lane.queue.pop_front();
+        }
         lane.busy = true;
         lane.inFlightAbort = item.abort;
         lane.inFlightNavGen = item.navGen;
@@ -216,9 +379,10 @@ private:
             // in Submit on the main thread. Once the queue stops, the slow lane no
             // longer starts work, so the item runs here and still completes its deferral.
             if (laneIndex == kNormal &&
+                !(item.abort && item.abort->is_aborting()) &&
                 slow_media_path::IsSlow(item.nativePath.empty() ? item.pathUtf8 : item.nativePath)) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (running_) {
+                if (running_ && !(item.abort && item.abort->is_aborting())) {
                     lanes_[kSlow].queue.push_back(std::move(item));
                     FinishLocked(kNormal);
                     PumpLocked(kSlow);
@@ -305,6 +469,13 @@ private:
                 return result;
             }
 
+            if (artwork.bytes.size() > kMaxArtworkSourceBytes ||
+                ExceedsSafeImageDimensions(artwork.bytes.data(), artwork.bytes.size())) {
+                result.cacheKey.clear();
+                result.statusCode = 415;
+                return result;
+            }
+
             if (item.maxSize > 0) {
                 int outW = 0, outH = 0;
                 const char* outMime = nullptr;
@@ -317,14 +488,29 @@ private:
                     outMime);
 
                 if (!resized.empty()) {
-                    result.bytes = std::move(resized);
+                    result.sharedBytes = std::make_shared<const std::vector<uint8_t>>(std::move(resized));
                     result.mime = outMime ? outMime : "image/jpeg";
+                } else if (outW > 0) {
+                    // Source dimensions already fit within maxSize; avoid caching oversized uncompressed blobs.
+                    if (artwork.bytes.size() > kMaxUnresizedCacheBytes) {
+                        result.cacheKey.clear();
+                    }
+                    result.sharedBytes = std::make_shared<const std::vector<uint8_t>>(std::move(artwork.bytes));
+                    result.mime = artwork.mimeType;
                 } else {
-                    result.bytes = std::move(artwork.bytes);
+                    // WIC failed to decode: never poison ScaledArtworkCache with corrupt/unresized bytes.
+                    result.cacheKey.clear();
+                    if (artwork.mimeType == "application/octet-stream" ||
+                        artwork.bytes.size() > kMaxUnresizedFallbackBytes) {
+                        result.statusCode = 415;
+                        return result;
+                    }
+                    result.sharedBytes = std::make_shared<const std::vector<uint8_t>>(std::move(artwork.bytes));
                     result.mime = artwork.mimeType;
                 }
             } else {
-                result.bytes = std::move(artwork.bytes);
+                result.cacheKey.clear();
+                result.sharedBytes = std::make_shared<const std::vector<uint8_t>>(std::move(artwork.bytes));
                 result.mime = artwork.mimeType;
             }
             result.statusCode = 200;
@@ -345,8 +531,9 @@ private:
         std::vector<CompletionFn> followers;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!leader.flightKey.empty()) {
-                auto fit = singleFlight_.find(leader.flightKey);
+            const std::string sfKey = FlightKeyFor(leader);
+            if (!sfKey.empty()) {
+                auto fit = singleFlight_.find(sfKey);
                 if (fit != singleFlight_.end()) {
                     followers = std::move(fit->second);
                     singleFlight_.erase(fit);
@@ -354,9 +541,20 @@ private:
             }
         }
 
-        PostCompletion(leader.complete, result);
+        if (!result.sharedBytes && !result.bytes.empty()) {
+            result.sharedBytes = std::make_shared<const std::vector<uint8_t>>(std::move(result.bytes));
+        }
+
+        if (followers.empty()) {
+            PostCompletion(leader.complete, std::move(result));
+            return;
+        }
+
+        ArtworkResult followerResult = result;
+        followerResult.cacheKey.clear();  // Leader writes L1 cache once; followers share sharedBytes zero-copy.
+        PostCompletion(leader.complete, std::move(result));
         for (auto& fn : followers) {
-            PostCompletion(std::move(fn), result);
+            PostCompletion(std::move(fn), followerResult);
         }
     }
 
@@ -371,8 +569,7 @@ private:
                 }
             });
         } catch (...) {
-            // Host teardown may reject main-thread posts; still complete deferral.
-            fn(std::move(r));
+            // Never invoke a moved-from std::function or call STA WebView2 COM APIs on a worker thread.
         }
     }
 

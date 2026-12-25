@@ -153,12 +153,21 @@ api::Result<js::SkipResult> QueueManager::SessionSkip(const js::SkipParams& para
         session.EndCurrent("superseded");
         session.current = std::move(session.next);
         session.next.reset();
+        // Shift core entry serials and legacy track IDs synchronously so a subsequent SessionSetNext
+        // before async AttributeNewTrack cannot withdraw the just-skipped-to current track from
+        // shadowRows, and AttributeNewTrack emits the new track's ID/title.
+        m_currentEntry = session.current->serial;
+        m_nextEntry = 0;
+        m_currentTrackId = session.current->id;
+        m_currentTitle = session.current->title;
+        m_nextTrackId.clear();
+        m_nextTitle.clear();
         auto& current = *session.current;
         current.attemptId = protocol::NewId();
         current.operationId = protocol::NewId();
         current.status = "preparing";
         session.operations.Begin({current.operationId, jit_session::OpKind::Skip, current.id, current.attemptId});
-        session.opBySerial[current.serial] = current.operationId;
+        session.BindOpSerial(current.serial, current.operationId);
         session.nextReady = false;
         session.ClearRequest();
         session.position.reset();
@@ -170,7 +179,9 @@ api::Result<js::SkipResult> QueueManager::SessionSkip(const js::SkipParams& para
     try {
         // 起播会保存并放回原生队列；首次衔接的自有队列项先撤回，免得下一条被再播一次。
         WithdrawNativeTicket();
-        ActivatePlaybackOnShadow(playlistIndex, row);
+        if (!ActivatePlaybackOnShadow(playlistIndex, row)) {
+            FailSessionOperation(result.operationId, "startFailed");
+        }
     } catch (...) {
         FailSessionOperation(result.operationId, "startFailed");
     }
@@ -183,6 +194,8 @@ api::Result<js::StopResult> QueueManager::SessionStop(const js::StopParams& para
     if (!document) return api::Fail("A trusted document is required", ApiErrorCode::NOT_OWNER);
     RefreshSessionOwner();
     js::StopResult result;
+    std::string guardKey;
+    uint64_t guardDigest = 0;
     bool stopPlayback = false;
     bool clearBuffer = false;
     {
@@ -194,6 +207,8 @@ api::Result<js::StopResult> QueueManager::SessionStop(const js::StopParams& para
         if (NativeRecovering()) {
             return api::Fail("Release the native context first", ApiErrorCode::CONFLICT, {{"details", {{"reason", "recoveryPending"}}}});
         }
+        guardKey = guard.key;
+        guardDigest = guard.digest;
         auto& session = *m_protocol;
         stopPlayback = session.started && session.phase == "active";
         clearBuffer = session.started;
@@ -207,9 +222,12 @@ api::Result<js::StopResult> QueueManager::SessionStop(const js::StopParams& para
         session.ClearRequest();
         DiscardPreparedNative();
         result.revision = session.revision;
-        session.requests.Record(guard.key, guard.digest, js::ToJson(result).dump());
         session.PublishState();
     }
+    // Withdraw native queue ticket BEFORE StopInternal/ClearInternal clears the shadow playlist,
+    // otherwise clearing shadow removes the (shadow, 0) ticket and causes WithdrawNativeTicket to
+    // misclassify a buffered manual occurrence as Submitted and break PlanRestore() (BUG-2).
+    WithdrawNativeTicket();
     if (stopPlayback) StopInternal(true);
     else if (clearBuffer) ClearInternal();
     bool native;
@@ -223,7 +241,14 @@ api::Result<js::StopResult> QueueManager::SessionStop(const js::StopParams& para
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_protocol) {
             ++m_protocol->revision;
+            result.revision = m_protocol->revision;
             m_protocol->PublishState();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_protocol) {
+            m_protocol->requests.Record(guardKey, guardDigest, js::ToJson(result).dump());
         }
     }
     return result;
@@ -358,7 +383,10 @@ void QueueManager::LegacyTakeover() {
 }
 
 std::optional<api::Failure> QueueManager::CheckNextWithdrawable(bool mayBePreselected) const {
-    if (!mayBePreselected || !m_nextEntry || m_rows.FirstRowOf(m_nextEntry) == jit_shadow::kNoRow) return std::nullopt;
+    if (!m_nextEntry || m_rows.FirstRowOf(m_nextEntry) == jit_shadow::kNoRow) return std::nullopt;
+    const bool gaplessPendingForNext =
+        HasPendingAttributionLocked() && m_pendingAttributionEntry == m_nextEntry;
+    if (!mayBePreselected && !gaplessPendingForNext) return std::nullopt;
     return api::Fail("The buffered next entry may already be picked to follow the current track", ApiErrorCode::CONFLICT,
                      {{"details", {{"reason", "nextPreselected"}}}});
 }

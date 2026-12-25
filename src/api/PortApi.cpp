@@ -24,20 +24,30 @@ HWND GetCallerHwnd(HWND callerHwnd) {
 // Id of the caller's window; ports, events and state changes are attributed
 // to it. Falls back to "main" when the caller cannot be matched to a window.
 std::string GetCallerWindowId(const CallerContext& caller) {
+    if (!caller.windowId.empty()) {
+        return caller.windowId;
+    }
+
+    auto& ctx = WebViewContext::GetInstance();
+    if (caller.callerHwnd && IsWindow(caller.callerHwnd)) {
+        std::string directId = ctx.GetWindowIdByHwnd(caller.callerHwnd);
+        if (!directId.empty()) {
+            return directId;
+        }
+    }
+
     HWND callerHwnd = GetCallerHwnd(caller.callerHwnd);
     if (!callerHwnd) {
         return "main";  // Fallback
     }
 
-    auto& ctx = WebViewContext::GetInstance();
-
-    // Try direct lookup
+    // Try top-level lookup
     std::string windowId = ctx.GetWindowIdByHwnd(callerHwnd);
     if (!windowId.empty()) {
         return windowId;
     }
 
-    // Panel mode: callerHwnd is top-level, need to find matching instance
+    // Panel mode fallback when callerHwnd is top-level
     for (auto instanceHwnd : ctx.GetAllInstances()) {
         if (instanceHwnd == callerHwnd ||
             ::GetAncestor(instanceHwnd, GA_ROOT) == callerHwnd) {

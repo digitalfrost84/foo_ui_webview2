@@ -41,7 +41,8 @@ void QueueManager::Initialize() {
 }
 
 void QueueManager::Shutdown() {
-    // Uninstall playlist lock before taking the mutex (SDK calls may trigger callbacks)
+    // Uninstall restore & shadow playlist locks before taking the mutex (SDK calls may trigger callbacks)
+    ReleaseNativeRestoreLocks();
     if (m_playlistLock.is_valid()) {
         auto plm = playlist_manager::get();
         size_t idx = m_shadowPlaylistIndex.load();
@@ -62,12 +63,31 @@ void QueueManager::Shutdown() {
     m_currentEntry = 0;
     m_nextEntry = 0;
     m_generations.EndSession();
+    m_pendingAttributionSeq = 0;
+    m_pendingAttributionEntry = 0;
 
     m_protocol.reset();
+    m_native.reset();
+    m_nativeTicket.reset();
+    m_needNextRequested = false;
+    {
+        std::lock_guard<std::mutex> failLock(m_engineFailuresMutex);
+        m_engineFailures.clear();
+    }
     m_initialized = false;
 
     FB2K_console_print("[JIT Queue] Shutdown");
 }
+
+namespace {
+class QueueManagerShutdownInitQuit : public initquit {
+public:
+    void on_quit() override {
+        QueueManager::GetInstance().Shutdown();
+    }
+};
+initquit_factory_t<QueueManagerShutdownInitQuit> g_queue_manager_shutdown_initquit;
+}  // namespace
 
 //==============================================================================
 // Core API Methods
@@ -264,6 +284,8 @@ void QueueManager::ClearInternal() {
     m_currentEntry = 0;
     m_nextEntry = 0;
     m_generations.EndSession();
+    m_pendingAttributionSeq = 0;
+    m_pendingAttributionEntry = 0;
     m_needNextRequested = false;
     m_state = State::Idle;
 
@@ -305,8 +327,9 @@ size_t QueueManager::GetBufferSize() const {
 }
 
 size_t QueueManager::GetShadowPlaylistIndex() const {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_shadowPlaylistIndex;
+    // m_shadowPlaylistIndex is already std::atomic<size_t>; locking m_mutex here
+    // creates a latent self-deadlock when called synchronously from PlaylistCallback (BUG-17).
+    return m_shadowPlaylistIndex.load();
 }
 
 bool QueueManager::IsActive() const {
@@ -322,6 +345,8 @@ void QueueManager::OnPlaybackNewTrack(const metadb_handle_ptr& track) {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         trackSeq = m_generations.TrackStarted();
+        m_pendingAttributionSeq = trackSeq;
+        m_pendingAttributionEntry = m_nextEntry;
     }
     // Attribute after the callback returns: inside it get_playing_item_location() can still report
     // the previous row, and removing rows here leaves the location fb2k reports afterwards invalid.
@@ -337,6 +362,13 @@ void QueueManager::AttributeNewTrack(std::uint64_t trackSeq, const metadb_handle
             return;
         }
     }
+    const auto clearPendingAttr = wil::scope_exit([this, trackSeq]() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pendingAttributionSeq == trackSeq) {
+            m_pendingAttributionSeq = 0;
+            m_pendingAttributionEntry = 0;
+        }
+    });
     metadb_handle_ptr playing;
     if (!playback_control::get()->get_now_playing(playing) || playing != track) {
         return;
@@ -431,6 +463,9 @@ void QueueManager::ReleaseSession(const char* reason) {
     if (m_state.load() == State::Idle) {
         return;
     }
+    // External takeover already flushed fb2k's native queue; revert any unplayed Queued manual
+    // occurrence back to Pending instead of misclassifying it as Submitted.
+    WithdrawNativeTicket(/*submitIfMissing=*/false, /*publishIfChanged=*/false);
     SessionPlaybackExternal();
     m_state = State::Idle;
     RestoreUserContext();
@@ -439,6 +474,8 @@ void QueueManager::ReleaseSession(const char* reason) {
         // The rows left in the shadow playlist become ownerless at the next comparison
         m_rows.Reset();
         m_generations.EndSession();
+        m_pendingAttributionSeq = 0;
+        m_pendingAttributionEntry = 0;
     }
     FB2K_console_print("[JIT Queue] Playback switched away from JIT queue: ", reason);
 }
@@ -465,14 +502,8 @@ void QueueManager::OnPlaybackStop(play_control::t_stop_reason reason) {
     
     if (reason == play_control::stop_reason_eof) {
         FB2K_console_print("[JIT Queue] Playback stopped - EOF");
-        
-        size_t bufferSize = GetBufferSize();
-        FB2K_console_print("[JIT Queue] Buffer size: ", bufferSize);
-        
-        if (bufferSize > 0) {
-            FB2K_console_print("[JIT Queue] Buffer has tracks, waiting for auto-play");
-        } else {
-            FB2K_console_print("[JIT Queue] Buffer empty, notifying frontend");
+        if (!playback_control::get()->is_playing()) {
+            FB2K_console_print("[JIT Queue] Playback ended at EOF, notifying frontend");
             NotifyListExhausted();
         }
     } else if (reason == play_control::stop_reason_starting_another) {

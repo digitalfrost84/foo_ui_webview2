@@ -55,10 +55,12 @@ HRESULT SharedPcmBuffer::PostReadOnly(ICoreWebView2* webview, const std::wstring
 void SharedPcmBuffer::Close() {
     if (buffer_ && data_) buffer_->Close();
     data_ = nullptr;
+    size_ = 0;
 }
 
 void SharedPcmBuffer::Detach() {
     // detach() 交出裸指针而不 Release；这里故意不接，引用随进程结束一起丢掉。
     (void)buffer_.detach();
     data_ = nullptr;
+    size_ = 0;
 }

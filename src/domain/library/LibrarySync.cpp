@@ -24,14 +24,26 @@ struct Session {
 };
 
 std::optional<Session> g_session;
+bool g_quitCommitted = false;
+bool g_inQuitCommit = false;
 
-// 修订号只在正常退出时写回。中途崩溃时 sessionOpen 仍为真，下次启动换 epoch（见 Resume）。
+// 修订号只在正常退出时写回。中途崩溃或退出后仍有晚到变更时 sessionOpen 保持为真，
+// 下次启动换 epoch（见 Resume），避免客户端静默漏变更。
 class LibrarySyncInitQuit : public initquit {
 public:
     void on_quit() override {
         if (!g_session) return;
-        g_cfg_revision = static_cast<int64_t>(g_session->log.Revision());
+        const int64_t finalRev = static_cast<int64_t>(g_session->log.Revision());
+        g_session.reset();
+        g_quitCommitted = true;
+        g_cfg_revision = finalRev;
         g_cfg_session_open = false;
+        g_inQuitCommit = true;
+        fb2k::configStore::get()->commitBlocking();
+        g_inQuitCommit = false;
+        if (g_cfg_session_open.get()) {
+            fb2k::configStore::get()->commitBlocking();
+        }
     }
 };
 
@@ -40,7 +52,7 @@ initquit_factory_t<LibrarySyncInitQuit> g_library_sync_initquit;
 }  // namespace
 
 void OnLibraryLoaded() {
-    if (g_session) return;
+    if (g_session || g_quitCommitted) return;
 
     const int64_t storedRevision = g_cfg_revision.get();
     Stored stored;
@@ -66,16 +78,32 @@ bool Recording() {
     return g_session.has_value();
 }
 
+bool AcceptingCallbacks() {
+    return g_session.has_value() || g_quitCommitted;
+}
+
 void OnItems(const std::vector<std::string>& handles, bool removed) {
-    if (g_session) g_session->log.Record(handles, removed);
+    if (handles.empty()) return;
+    if (g_session) {
+        g_session->log.Record(handles, removed);
+    } else if (g_quitCommitted && !g_cfg_session_open.get()) {
+        // A library mutation fired after on_quit() committed sessionOpen=false:
+        // reopen and persist the flag so next boot rotates epoch instead of silently dropping changes.
+        g_cfg_session_open = true;
+        if (!g_inQuitCommit) {
+            fb2k::configStore::get()->commitBlocking();
+        }
+    }
 }
 
 const std::string& Epoch() {
-    return g_session->epoch;
+    static const std::string kEmpty;
+    return g_session ? g_session->epoch : kEmpty;
 }
 
 const ChangeLog& Log() {
-    return g_session->log;
+    static const ChangeLog kEmpty;
+    return g_session ? g_session->log : kEmpty;
 }
 
 }  // namespace library_sync

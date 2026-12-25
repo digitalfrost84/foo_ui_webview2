@@ -218,6 +218,12 @@ private:
     // Every add takes a ticket when accepted and is dropped without side effects once a later
     // command has superseded it; only the latest track's deferred attribution step acts
     jit_shadow::Generations m_generations;
+    std::uint64_t m_pendingAttributionSeq = 0;
+    jit_shadow::EntrySerial m_pendingAttributionEntry = 0;
+
+    bool HasPendingAttributionLocked() const {
+        return m_pendingAttributionSeq != 0 && m_generations.IsLatestTrack(m_pendingAttributionSeq);
+    }
 
     std::atomic<bool> m_needNextRequested{false};
 
@@ -326,7 +332,8 @@ private:
                               jit_shadow::Ticket ticket);
     // 下一条加入影子后，原生当前不在影子里时为它排入首次衔接的原生队列项。
     void QueueNativeTicket(jit_shadow::EntrySerial entry);
-    void WithdrawNativeTicket();
+    void WithdrawNativeTicket(bool submitIfMissing = true, bool publishIfChanged = true);
+    void ReleaseNativeRestoreLocks();
     // 交还接管上下文：detach 只结束上下文；否则撤回自有队列项，按出现账交还未消费的出现、
     // 接上来源后继。成功或无事可做时返回空；部分完成时保留恢复记录，可用新请求继续。
     std::optional<api::Failure> RestoreNativeContext(bool detach);
@@ -421,8 +428,8 @@ private:
                              const std::string& location, bool locationIsPath, jit_shadow::EntrySerial entry,
                              jit_shadow::Ticket ticket);
 
-    // Starts playback on a row of the shadow playlist.
-    void ActivatePlaybackOnShadow(size_t playlistIndex, size_t row);
+    // Starts playback on a row of the shadow playlist; returns false if the playlist action failed.
+    bool ActivatePlaybackOnShadow(size_t playlistIndex, size_t row);
 
     // Playlist lock instance (tracks index changes, blocks rename/delete)
     service_ptr_t<playlist_lock> m_playlistLock;

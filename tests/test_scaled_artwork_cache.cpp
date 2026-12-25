@@ -5,6 +5,7 @@
 #include "../src/webview/ScaledArtworkCache.h"
 
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -267,6 +268,26 @@ TEST(ScaledArtworkCache, NullBytesAreIgnored) {
     EXPECT_EQ(cache.EntryCount(), 0u);
 }
 
+TEST(ScaledArtworkCache, EmptyBytesAreIgnored) {
+    ScaledArtworkCache cache(Limits(100, 1 << 20));
+    cache.Put(Key(0), Bytes(0), "image/jpeg", "", Clock::now());
+    EXPECT_EQ(cache.EntryCount(), 0u);
+    EXPECT_EQ(cache.TotalBytes(), 0u);
+}
+
+TEST(ScaledArtworkCache, NearMaxSizeTByteLimitEvictsWithoutOverflow) {
+    // Regression guard for subtraction-form fits(): totalBytes_ + incomingBytes would wrap size_t
+    // when maxBytes is configured near SIZE_MAX, falsely passing fits() without evicting.
+    const size_t hugeLimit = (std::numeric_limits<size_t>::max)() - 16u;
+    ScaledArtworkCache cache(Limits(10, hugeLimit));
+    const auto base = Clock::now();
+
+    cache.Put(Key(0), Bytes(64), "image/jpeg", "fp0", base);
+    cache.Put(Key(1), Bytes(64), "image/jpeg", "fp1", base + Seconds(1));
+    EXPECT_EQ(cache.EntryCount(), 2u);
+    EXPECT_EQ(cache.TotalBytes(), 128u);
+}
+
 TEST(ArtworkMissCache, MissAnswersUntilTtl) {
     artwork_cache::ArtworkMissCache misses(10, Seconds(30));
     const auto base = Clock::now();
@@ -295,13 +316,17 @@ TEST(ArtworkMissCache, FullMapOfLiveMissesIsCleared) {
     artwork_cache::ArtworkMissCache misses(3, Seconds(30));
     const auto base = Clock::now();
     for (int i = 0; i < 3; ++i) {
-        misses.Record(Key(i), base);
+        misses.Record(Key(i), base + Seconds(i));
     }
 
-    misses.Record(Key(3), base + Seconds(1));
+    misses.Record(Key(3), base + Seconds(3));
 
-    EXPECT_EQ(misses.EntryCount(), 1u);
-    EXPECT_TRUE(misses.Contains(Key(3), base + Seconds(1)));
+    // Hardened policy: evict oldest live miss instead of wiping the entire cache.
+    EXPECT_EQ(misses.EntryCount(), 3u);
+    EXPECT_FALSE(misses.Contains(Key(0), base + Seconds(3)));
+    EXPECT_TRUE(misses.Contains(Key(1), base + Seconds(3)));
+    EXPECT_TRUE(misses.Contains(Key(2), base + Seconds(3)));
+    EXPECT_TRUE(misses.Contains(Key(3), base + Seconds(3)));
 }
 
 TEST(ArtworkMissCache, RerecordingAKnownKeyDoesNotSweep) {

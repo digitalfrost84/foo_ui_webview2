@@ -103,6 +103,14 @@ public:
     // yields an empty result.
     FinishResult Finish(std::uint64_t jobId, JobOutcome outcome);
 
+    // Two-phase completion for callers that perform outbound STA COM delivery
+    // before releasing a large per-job resource (e.g. 256 MiB SharedPcmBuffer):
+    //   1. BeginFinish detaches waiters and removes openByKey_ / jobByTask_ while
+    //      keeping the job in JobState::Aborting so ActiveCount() stays occupied.
+    //   2. CompleteFinish erases the job and runs Pump() once the resource is freed.
+    FinishResult BeginFinish(std::uint64_t jobId, JobOutcome outcome);
+    std::vector<std::uint64_t> CompleteFinish(std::uint64_t jobId);
+
     struct DropResult {
         std::vector<std::uint64_t> abort;
         std::vector<std::uint64_t> discarded;

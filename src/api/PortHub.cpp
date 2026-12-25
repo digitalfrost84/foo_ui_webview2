@@ -27,21 +27,28 @@ std::string PortHub::GeneratePortId() {
     return oss.str();
 }
 
-void PortHub::CleanupExpiredStates() {
-    auto now = std::chrono::system_clock::now();
+std::vector<api::state::DeletedPayload> PortHub::CollectExpiredStatesLocked() {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<api::state::DeletedPayload> expired;
 
     for (auto it = m_states.begin(); it != m_states.end(); ) {
         if (it->second.expiresAt && *it->second.expiresAt <= now) {
-            // Broadcast state:deleted event before removing (per design doc)
             api::state::DeletedPayload payload;
             payload.key = it->first;
             payload.sourceWindowId = "";  // No source for TTL expiration
             payload.reason = "expired";
-            api::emit::Broadcast<api::state::events::Deleted>(payload);
+            expired.push_back(std::move(payload));
             it = m_states.erase(it);
         } else {
             ++it;
         }
+    }
+    return expired;
+}
+
+static void BroadcastExpiredStates(const std::vector<api::state::DeletedPayload>& expired) {
+    for (const auto& payload : expired) {
+        api::emit::Broadcast<api::state::events::Deleted>(payload);
     }
 }
 
@@ -75,10 +82,12 @@ static std::int64_t EpochMs(std::chrono::system_clock::time_point time) {
 
 api::port::ConnectResult PortHub::CreatePort(const std::string& name, const std::string& windowId,
                                              HWND page) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    std::string portId = GeneratePortId();
-    m_ports.Add({portId, name, windowId, page});
+    std::string portId;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        portId = GeneratePortId();
+        m_ports.Add({portId, name, windowId, page});
+    }
 
     api::port::ConnectedPayload event;
     event.portId = portId;
@@ -94,19 +103,24 @@ api::port::ConnectResult PortHub::CreatePort(const std::string& name, const std:
 }
 
 api::Result<void> PortHub::DestroyPort(const std::string& portId, const std::string& callerWindowId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::optional<port_registry::Port> removed;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-    const auto* info = m_ports.Find(portId);
-    if (!info) {
-        return api::Fail("Port not found", ApiErrorCode::PORT_NOT_FOUND);
+        const auto* info = m_ports.Find(portId);
+        if (!info) {
+            return api::Fail("Port not found", ApiErrorCode::PORT_NOT_FOUND);
+        }
+
+        // Ownership check: only the window that created the port can disconnect it
+        if (!callerWindowId.empty() && info->windowId != callerWindowId) {
+            return api::Fail("Permission denied: port belongs to another window", ApiErrorCode::PERMISSION_DENIED);
+        }
+
+        removed = m_ports.Remove(portId);
     }
 
-    // Ownership check: only the window that created the port can disconnect it
-    if (!callerWindowId.empty() && info->windowId != callerWindowId) {
-        return api::Fail("Permission denied: port belongs to another window", ApiErrorCode::PERMISSION_DENIED);
-    }
-
-    if (const auto removed = m_ports.Remove(portId)) {
+    if (removed) {
         AnnounceDisconnected(removed->portId, removed->name, removed->windowId);
     }
 
@@ -115,26 +129,30 @@ api::Result<void> PortHub::DestroyPort(const std::string& portId, const std::str
 
 api::Result<api::port::PostMessageResult> PortHub::PostMessage(const std::string& portId, const json& message,
                                                                const std::string& sourceWindowId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<std::pair<std::string, std::string>> targets;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-    const auto* senderInfo = m_ports.Find(portId);
-    if (!senderInfo) {
-        return api::Fail("Port not found", ApiErrorCode::PORT_NOT_FOUND);
-    }
+        const auto* senderInfo = m_ports.Find(portId);
+        if (!senderInfo) {
+            return api::Fail("Port not found", ApiErrorCode::PORT_NOT_FOUND);
+        }
 
-    // Verify sender owns this port
-    if (!sourceWindowId.empty() && senderInfo->windowId != sourceWindowId) {
-        return api::Fail("Port does not belong to caller window", ApiErrorCode::PERMISSION_DENIED);
+        // Verify sender owns this port
+        if (!sourceWindowId.empty() && senderInfo->windowId != sourceWindowId) {
+            return api::Fail("Port does not belong to caller window", ApiErrorCode::PERMISSION_DENIED);
+        }
+
+        for (const auto* target : m_ports.ChannelPorts(senderInfo->name)) {
+            if (target->portId == portId) continue; // Skip sender
+            targets.emplace_back(target->windowId, target->portId);
+        }
     }
 
     api::port::PostMessageResult result;
-
-    // Every other port with the same name
-    for (const auto* target : m_ports.ChannelPorts(senderInfo->name)) {
-        if (target->portId == portId) continue; // Skip sender
-
-        if (api::emit::SendTo<api::port::events::Message>(target->windowId,
-                                                          MessageTo(target->portId, portId, sourceWindowId, message))) {
+    for (const auto& [targetWindowId, targetPortId] : targets) {
+        if (api::emit::SendTo<api::port::events::Message>(targetWindowId,
+                                                          MessageTo(targetPortId, portId, sourceWindowId, message))) {
             result.recipients++;
         }
     }
@@ -144,28 +162,32 @@ api::Result<api::port::PostMessageResult> PortHub::PostMessage(const std::string
 
 api::Result<void> PortHub::PostMessageTo(const std::string& portId, const std::string& targetPortId,
                                          const json& message, const std::string& sourceWindowId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::string targetWindowId;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Verify sender port exists
-    const auto* senderInfo = m_ports.Find(portId);
-    if (!senderInfo) {
-        return api::Fail("Sender port not found", ApiErrorCode::PORT_NOT_FOUND);
-    }
+        // Verify sender port exists
+        const auto* senderInfo = m_ports.Find(portId);
+        if (!senderInfo) {
+            return api::Fail("Sender port not found", ApiErrorCode::PORT_NOT_FOUND);
+        }
 
-    // Verify sender owns this port
-    if (!sourceWindowId.empty() && senderInfo->windowId != sourceWindowId) {
-        return api::Fail("Port does not belong to caller window", ApiErrorCode::PERMISSION_DENIED);
-    }
+        // Verify sender owns this port
+        if (!sourceWindowId.empty() && senderInfo->windowId != sourceWindowId) {
+            return api::Fail("Port does not belong to caller window", ApiErrorCode::PERMISSION_DENIED);
+        }
 
-    // Verify target port exists
-    const auto* targetInfo = m_ports.Find(targetPortId);
-    if (!targetInfo) {
-        return api::Fail("Target port not found", ApiErrorCode::TARGET_NOT_FOUND);
+        // Verify target port exists
+        const auto* targetInfo = m_ports.Find(targetPortId);
+        if (!targetInfo) {
+            return api::Fail("Target port not found", ApiErrorCode::TARGET_NOT_FOUND);
+        }
+        targetWindowId = targetInfo->windowId;
     }
 
     // The target port is known, so a failed send means its window is gone or
     // did not take the event.
-    if (!api::emit::SendTo<api::port::events::Message>(targetInfo->windowId,
+    if (!api::emit::SendTo<api::port::events::Message>(targetWindowId,
                                                        MessageTo(targetPortId, portId, sourceWindowId, message))) {
         return api::Fail("Target window did not receive the message", ApiErrorCode::OPERATION_FAILED,
                          {{"targetPortId", targetPortId}});
@@ -201,17 +223,23 @@ api::port::GetPortsResult PortHub::GetPorts(const std::optional<std::string>& na
 }
 
 void PortHub::CleanupWindowPorts(const std::string& windowId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    for (const auto& port : m_ports.RemoveWindow(windowId)) {
+    std::vector<port_registry::Port> removed;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        removed = m_ports.RemoveWindow(windowId);
+    }
+    for (const auto& port : removed) {
         AnnounceDisconnected(port.portId, port.name, port.windowId);
     }
 }
 
 void PortHub::CleanupPagePorts(HWND page) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    for (const auto& port : m_ports.RemovePage(page)) {
+    std::vector<port_registry::Port> removed;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        removed = m_ports.RemovePage(page);
+    }
+    for (const auto& port : removed) {
         AnnounceDisconnected(port.portId, port.name, port.windowId);
     }
 }
@@ -222,9 +250,8 @@ void PortHub::CleanupPagePorts(HWND page) {
 
 api::event::EmitResult PortHub::EmitEvent(const std::string& event, const json& payload,
                                           const std::string& sourceWindowId, bool excludeSelf) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
     // Build event envelope per design doc: { payload, sourceWindowId }
+    // Do not hold m_mutex across WebViewContext/COM dispatch to avoid STA reentrancy deadlocks.
     json envelope = {
         {"payload", payload},
         {"sourceWindowId", sourceWindowId}
@@ -237,16 +264,14 @@ api::event::EmitResult PortHub::EmitEvent(const std::string& event, const json& 
         // Get HWND for source window to exclude
         HWND excludeHwnd = ctx.GetHwndByWindowId(sourceWindowId);
         if (excludeHwnd) {
-            // Broadcast to caller's event name directly (not event:broadcast)
             ctx.BroadcastEventExcept(event, envelope, excludeHwnd);
-            result.recipients = static_cast<std::int64_t>(ctx.GetInstanceCount()) - 1;
+            const size_t count = ctx.GetInstanceCount();
+            result.recipients = count > 0 ? static_cast<std::int64_t>(count - 1) : 0;
         } else {
-            // Fallback to full broadcast if window not found
             ctx.BroadcastEvent(event, envelope);
             result.recipients = static_cast<std::int64_t>(ctx.GetInstanceCount());
         }
     } else {
-        // Broadcast to caller's event name directly
         ctx.BroadcastEvent(event, envelope);
         result.recipients = static_cast<std::int64_t>(ctx.GetInstanceCount());
     }
@@ -256,16 +281,11 @@ api::event::EmitResult PortHub::EmitEvent(const std::string& event, const json& 
 
 api::Result<void> PortHub::EmitEventTo(const std::string& event, const json& payload,
                                        const std::string& sourceWindowId, const std::string& targetWindowId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    // Build event envelope per design doc: { payload, sourceWindowId }
     json envelope = {
         {"payload", payload},
         {"sourceWindowId", sourceWindowId}
     };
 
-    // Send to caller's event name directly (not event:broadcast). SendEventTo
-    // fails when no open window has the id.
     if (!WebViewContext::GetInstance().SendEventTo(targetWindowId, event, envelope)) {
         return api::Fail("No window has this id", ApiErrorCode::NOT_FOUND, {{"targetWindowId", targetWindowId}});
     }
@@ -277,25 +297,23 @@ api::Result<void> PortHub::EmitEventTo(const std::string& event, const json& pay
 // ============================================================================
 
 api::state::GetResult PortHub::GetState(const std::string& key) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    // Clean up expired entries first
-    CleanupExpiredStates();
-
     api::state::GetResult result;
-    auto it = m_states.find(key);
-    if (it == m_states.end()) {
-        result.exists = false;
-        return result;
-    }
+    std::vector<api::state::DeletedPayload> expired;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        expired = CollectExpiredStatesLocked();
 
-    result.exists = true;
-    result.key = key;
-    result.value = it->second.value;
-    if (it->second.expiresAt) {
-        result.expiresAt = EpochMs(*it->second.expiresAt);
+        auto it = m_states.find(key);
+        if (it == m_states.end()) {
+            result.exists = false;
+        } else {
+            result.exists = true;
+            result.key = key;
+            result.value = it->second.value;
+            result.expiresAt = it->second.expiresAtEpochMs;
+        }
     }
-
+    BroadcastExpiredStates(expired);
     return result;
 }
 
@@ -303,61 +321,92 @@ api::state::SetResult PortHub::SetState(const std::string& key, const json& valu
                                         const std::string& sourceWindowId,
                                         bool silent,
                                         std::optional<int64_t> ttlMs) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    // Get previous value for event
-    json previousValue = nullptr;
-    auto existingIt = m_states.find(key);
-    if (existingIt != m_states.end()) {
-        previousValue = existingIt->second.value;
-    }
-
-    StateEntry entry;
-    entry.value = value;
-
     api::state::SetResult result;
+    std::vector<api::state::DeletedPayload> expired;
+    std::optional<api::state::ChangedPayload> changed;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        expired = CollectExpiredStatesLocked();
 
-    if (ttlMs && *ttlMs > 0) {
-        entry.expiresAt = std::chrono::system_clock::now() + std::chrono::milliseconds(*ttlMs);
-        result.expiresAt = EpochMs(*entry.expiresAt);
+        constexpr size_t kMaxStateKeys = 4096;
+        if (!m_states.contains(key) && m_states.size() >= kMaxStateKeys && !m_states.empty()) {
+            auto victim = m_states.end();
+            for (auto it = m_states.begin(); it != m_states.end(); ++it) {
+                if (!it->second.expiresAt) continue;
+                if (victim == m_states.end() || *it->second.expiresAt < *victim->second.expiresAt) {
+                    victim = it;
+                }
+            }
+            if (victim == m_states.end()) {
+                victim = m_states.begin();
+            }
+            api::state::DeletedPayload evicted;
+            evicted.key = victim->first;
+            evicted.sourceWindowId = victim->second.expiresAt ? "" : sourceWindowId;
+            evicted.reason = victim->second.expiresAt ? "expired" : "deleted";
+            expired.push_back(std::move(evicted));
+            m_states.erase(victim);
+        }
+
+        // Get previous value for event
+        json previousValue = nullptr;
+        auto existingIt = m_states.find(key);
+        if (existingIt != m_states.end()) {
+            previousValue = existingIt->second.value;
+        }
+
+        StateEntry entry;
+        entry.value = value;
+
+        if (ttlMs && *ttlMs > 0) {
+            entry.expiresAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(*ttlMs);
+            entry.expiresAtEpochMs = EpochMs(std::chrono::system_clock::now() + std::chrono::milliseconds(*ttlMs));
+            result.expiresAt = entry.expiresAtEpochMs;
+        }
+
+        m_states[key] = std::move(entry);
+
+        if (!silent) {
+            api::state::ChangedPayload payload;
+            payload.key = key;
+            payload.value = value;
+            payload.previousValue = previousValue;
+            payload.sourceWindowId = sourceWindowId;
+            payload.expiresAt = result.expiresAt;
+            changed = std::move(payload);
+        }
     }
-
-    m_states[key] = std::move(entry);
-
-    // Broadcast state:changed event (unless silent)
-    if (!silent) {
-        api::state::ChangedPayload payload;
-        payload.key = key;
-        payload.value = value;
-        payload.previousValue = previousValue;
-        payload.sourceWindowId = sourceWindowId;
-        payload.expiresAt = result.expiresAt;
-        api::emit::Broadcast<api::state::events::Changed>(payload);
+    BroadcastExpiredStates(expired);
+    if (changed) {
+        api::emit::Broadcast<api::state::events::Changed>(*changed);
     }
-
     return result;
 }
 
 api::state::DeleteResult PortHub::DeleteState(const std::string& key, const std::string& sourceWindowId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    auto it = m_states.find(key);
-    bool existed = (it != m_states.end());
-
-    if (existed) {
-        m_states.erase(it);
-
-        // Broadcast state:deleted event
-        api::state::DeletedPayload payload;
-        payload.key = key;
-        payload.sourceWindowId = sourceWindowId;
-        payload.reason = "deleted";
-        api::emit::Broadcast<api::state::events::Deleted>(payload);
-    }
-
-    // Always succeed, reporting whether the key was there
     api::state::DeleteResult result;
-    result.existed = existed;
+    std::vector<api::state::DeletedPayload> expired;
+    std::optional<api::state::DeletedPayload> deleted;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        expired = CollectExpiredStatesLocked();
+
+        auto it = m_states.find(key);
+        result.existed = (it != m_states.end());
+
+        if (result.existed) {
+            m_states.erase(it);
+            api::state::DeletedPayload payload;
+            payload.key = key;
+            payload.sourceWindowId = sourceWindowId;
+            payload.reason = "deleted";
+            deleted = std::move(payload);
+        }
+    }
+    BroadcastExpiredStates(expired);
+    if (deleted) {
+        api::emit::Broadcast<api::state::events::Deleted>(*deleted);
+    }
     return result;
 }
 
@@ -375,17 +424,18 @@ static bool MatchPattern(const std::string& key, const std::string& pattern) {
 }
 
 api::state::KeysResult PortHub::GetStateKeys(const std::string& pattern) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    // Clean up expired entries first
-    CleanupExpiredStates();
-
     api::state::KeysResult result;
-    for (const auto& [key, _] : m_states) {
-        if (MatchPattern(key, pattern)) {
-            result.keys.push_back(key);
+    std::vector<api::state::DeletedPayload> expired;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        expired = CollectExpiredStatesLocked();
+
+        for (const auto& [key, _] : m_states) {
+            if (MatchPattern(key, pattern)) {
+                result.keys.push_back(key);
+            }
         }
     }
-
+    BroadcastExpiredStates(expired);
     return result;
 }

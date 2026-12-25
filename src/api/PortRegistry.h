@@ -31,6 +31,9 @@ struct Port {
 class PortRegistry {
 public:
     void Add(const Port& port) {
+        if (ports_.contains(port.portId)) {
+            Remove(port.portId);
+        }
         byName_[port.name].insert(port.portId);
         byWindow_[port.windowId].insert(port.portId);
         if (port.page) byPage_[port.page].insert(port.portId);

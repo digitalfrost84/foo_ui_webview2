@@ -1,6 +1,7 @@
 // PortHub.h - Cross-window communication hub (Port/Event/State)
 // Part of foo_ui_webview2 - foobar2000 WebView2 UI Plugin
 #pragma once
+#include "pch.h"
 
 #include <string>
 #include <unordered_map>
@@ -112,17 +113,18 @@ private:
     PortHub(const PortHub&) = delete;
     PortHub& operator=(const PortHub&) = delete;
 
-    // State entry with optional expiration
+    // State entry with monotonic expiration (immune to wall-clock jumps) + wire epoch timestamp.
     struct StateEntry {
         json value;
-        std::optional<std::chrono::system_clock::time_point> expiresAt;
+        std::optional<std::chrono::steady_clock::time_point> expiresAt;
+        std::optional<std::int64_t> expiresAtEpochMs;
     };
 
     // Generate unique port ID
     std::string GeneratePortId();
 
-    // Clean up expired state entries
-    void CleanupExpiredStates();
+    // Collect and erase expired state entries under m_mutex; caller broadcasts outside lock.
+    std::vector<api::state::DeletedPayload> CollectExpiredStatesLocked();
 
     // Thread safety
     mutable std::mutex m_mutex;

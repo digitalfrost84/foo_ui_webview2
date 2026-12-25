@@ -181,7 +181,9 @@ void CompleteRead(const std::weak_ptr<MediaRouteState>& weak, const ReadContext&
             if (status == 410) media::Tokens().Revoke(context.key);
             if (status == 200 || status == 206) media::Tokens().Touch(context.key);
             static const std::vector<std::uint8_t> empty;
-            Respond(host.GetEnvironment(), pending.args.Get(), status, pending.origin, &token, &context.options.range,
+            const media::MediaToken* responseToken =
+                (status == 200 || status == 206 || status == 416) ? &token : nullptr;
+            Respond(host.GetEnvironment(), pending.args.Get(), status, pending.origin, responseToken, &context.options.range,
                     status == 200 || status == 206 ? result.bytes : empty, context.options.head);
         });
 }

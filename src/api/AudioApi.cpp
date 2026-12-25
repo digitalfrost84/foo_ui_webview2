@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -2061,7 +2062,17 @@ namespace {
                                                                 MakeWaveformFailed(waiter, result.code, result.error));
             }
         }
-        StartWaveformJobs(finished.start);
+        // Re-check shuttingDown and active queue state after outbound COM delivery (STA reentrancy guard).
+        if (!jobs.shuttingDown) {
+            std::vector<uint64_t> stillActive;
+            for (uint64_t nextId : finished.start) {
+                if (jobs.queue.HasJob(nextId) &&
+                    jobs.queue.StateOf(nextId) == fb2k_waveform::JobState::Decoding) {
+                    stillActive.push_back(nextId);
+                }
+            }
+            StartWaveformJobs(stillActive);
+        }
     }
 
     // 整轨波形的应答：请求回显的几项在 ready 与 pending 两种应答里都带
@@ -2325,6 +2336,9 @@ namespace {
             // 格式以解码器实际输出的为准，可能与请求时读到的技术信息不同
             const unsigned sourceRate = chunk.get_srate();
             const unsigned sourceChannels = chunk.get_channels();
+            if (sourceRate == 0 || sourceChannels == 0) {
+                return fail(ApiErrorCode::DECODE_FAILED, "Decoder produced an invalid audio format");
+            }
             const unsigned channelConfig = chunk.get_channel_config();
             const std::uint32_t outputRate = spec.sampleRate != 0 ? spec.sampleRate : sourceRate;
 
@@ -2335,11 +2349,17 @@ namespace {
 
             // 容量按缓冲实际大小与实际声道数重算（D8）
             const auto capacity = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(fb2k_pcm::CapacityFramesFor(size, spec.mono ? 1u : sourceChannels), UINT32_MAX));
+                (std::min)(fb2k_pcm::CapacityFramesFor(size, spec.mono ? 1u : sourceChannels),
+                           static_cast<std::uint64_t>(UINT32_MAX)));
             fb2k_pcm::PlanarPacker<audio_sample> packer(reinterpret_cast<float*>(base + fb2k_pcm::kHeaderBytes),
                                                         capacity, sourceChannels, spec.mono);
-            const auto toFrame = [sourceRate](double seconds) {
-                return static_cast<std::uint64_t>(std::llround(seconds * sourceRate));
+            const auto toFrame = [sourceRate](double seconds) -> std::uint64_t {
+                const double clamped = (std::max)(0.0, seconds);
+                const double raw = std::round(clamped * static_cast<double>(sourceRate));
+                constexpr double kMaxFrame = static_cast<double>(UINT64_MAX >> 1);
+                return (!std::isfinite(raw) || raw >= kMaxFrame)
+                    ? (UINT64_MAX >> 1)
+                    : static_cast<std::uint64_t>(raw);
             };
             const std::uint64_t startFrame = toFrame(spec.start);
             fb2k_pcm::RangeClipper clipper(startFrame,
@@ -2349,6 +2369,7 @@ namespace {
             // 重采样器按 resampler.h 的约定输出目标采样率；输出别的格式就当不支持
             dsp_chunk_list_impl list;
             bool resamplerMismatch = false;
+            bool chunkOverflow = false;
             auto runResampler = [&](int flags) {
                 resampler->run_abortable(&list, spec.handle, flags, abort);
                 bool more = true;
@@ -2367,6 +2388,10 @@ namespace {
             // 喂一段源帧；数据区写满或重采样器输出不对时返回假，调用方就此停下
             auto feed = [&](const audio_sample* frames, std::uint64_t count) {
                 if (!resampler.is_valid()) return packer.Append(frames, count);
+                if (count > (std::numeric_limits<t_size>::max)() / sourceChannels) {
+                    chunkOverflow = true;
+                    return false;
+                }
                 list.add_item(static_cast<t_size>(count) * sourceChannels)
                     ->set_data(frames, static_cast<t_size>(count), sourceChannels, sourceRate, channelConfig);
                 return runResampler(0);
@@ -2382,12 +2407,19 @@ namespace {
                 }
                 const fb2k_pcm::RangeClipper::Span span = clipper.Next(chunk.get_sample_count());
                 if (span.take > 0) {
+                    if (span.skip > (std::numeric_limits<t_size>::max)() / sourceChannels) {
+                        chunkOverflow = true;
+                        break;
+                    }
                     more = feed(chunk.get_data() + static_cast<t_size>(span.skip) * sourceChannels, span.take);
                 }
                 if (span.done) break;
             } while (more && decoder->run(chunk, abort));
             if (more && resampler.is_valid()) runResampler(dsp::END_OF_TRACK | dsp::FLUSH);
 
+            if (chunkOverflow) {
+                return fail(ApiErrorCode::DECODE_FAILED, "Decoded chunk size overflow");
+            }
             if (resamplerMismatch) {
                 return fail(ApiErrorCode::NOT_SUPPORTED, "The resampler did not convert to the requested sample rate");
             }
@@ -2632,17 +2664,21 @@ namespace {
         // 退出时等待者已全部丢弃、缓冲已 detach（D15），晚到的 worker 只释放自己的记录
         if (state.shuttingDown) return;
 
-        const auto finished = state.queue.Finish(jobId, result.outcome);
+        const auto finishing = state.queue.BeginFinish(jobId, result.outcome);
         FB2K_console_print("[TaskLifecycle] audio.decodePcm status=finished job=", std::to_string(jobId).c_str(),
                            " outcome=", JobOutcomeName(result.outcome),
-                           " waiters=", std::to_string(finished.notify.size()).c_str());
+                           " waiters=", std::to_string(finishing.notify.size()).c_str());
         // 等待者全部取消、而解码已越过最后一次中止检查时，notify 为空，结果随缓冲一起丢掉
-        for (const fb2k_waveform::Waiter& waiter : finished.notify) {
+        for (const fb2k_waveform::Waiter& waiter : finishing.notify) {
             DeliverPcmResult(job, waiter, result);
         }
-        // 先关掉这一块再启动下一个任务，宿主侧同时最多一块解码缓冲（D9）
+        // 先关掉这一块再释放并发槽位启动下一个任务，宿主侧同时最多一块解码缓冲（D9）
         job.buffer.reset();
-        StartPcmJobs(finished.start);
+        // Re-check shuttingDown after outbound COM delivery before releasing the concurrency=1 slot.
+        if (!state.shuttingDown) {
+            const auto toStart = state.queue.CompleteFinish(jobId);
+            StartPcmJobs(toStart);
+        }
     }
 
     // PCM 各方法在请求时就能判定的失败：记一笔失败日志，details 原样放进失败信封
@@ -2906,21 +2942,39 @@ namespace {
         state.subscriptions.erase(state.subscriptions.begin() + static_cast<std::ptrdiff_t>(index));
     }
 
+    std::optional<size_t> FindPcmStreamIndexById(const std::string& subId) {
+        const auto& subs = GetPcmStreams().subscriptions;
+        for (size_t idx = 0; idx < subs.size(); ++idx) {
+            if (subs[idx]->id == subId) return idx;
+        }
+        return std::nullopt;
+    }
+
     // 按这一块的格式建新一代缓冲并投递给订阅的页面；有旧的一代就关掉它并发 audio:stream 换代事件。
     // 成功返回空，失败返回写进日志的原因，订阅由调用方结束
-    const char* RotatePcmStreamEpoch(PcmStreamSubscription& sub, WebViewHost& host, std::uint32_t sampleRate,
+    const char* RotatePcmStreamEpoch(const std::string& subId, WebViewHost& host, std::uint32_t sampleRate,
                                      std::uint32_t channels, double hostTimeMs) {
+        auto& state = GetPcmStreams();
+        auto idxOpt = FindPcmStreamIndexById(subId);
+        if (!idxOpt) return nullptr;
         if (!host.IsCurrentDocumentTrusted()) return "origin-denied";
-        const std::uint32_t capacity = fb2k_pcm::RingCapacityFrames(sub.bufferSeconds, sampleRate, channels);
+        const double bufferSeconds = state.subscriptions[*idxOpt]->bufferSeconds;
+        const std::uint32_t epoch = state.subscriptions[*idxOpt]->epoch + 1;
+        const std::uint32_t capacity = fb2k_pcm::RingCapacityFrames(bufferSeconds, sampleRate, channels);
+        if (capacity == 0) {
+            FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", subId.c_str(),
+                               " unsupported format=", std::to_string(sampleRate).c_str(), "/",
+                               std::to_string(channels).c_str());
+            return "unsupported-format";
+        }
         HRESULT hr = S_OK;
         std::unique_ptr<SharedPcmBuffer> next =
             SharedPcmBuffer::Create(host.GetEnvironment(), fb2k_pcm::BufferBytes(capacity, channels), &hr);
         if (!next) {
-            FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", sub.id.c_str(),
+            FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", subId.c_str(),
                                " buffer allocation failed hr=0x", pfc::format_hex(static_cast<std::uint32_t>(hr), 8));
             return "buffer-allocation";
         }
-        const std::uint32_t epoch = sub.epoch + 1;
         fb2k_pcm::Header header;
         header.mode = fb2k_pcm::BufferMode::Ring;
         header.sampleRate = sampleRate;
@@ -2932,7 +2986,7 @@ namespace {
 
         const json additionalData = {
             {"purpose", "audio.subscribeStream"},
-            {"subscriptionId", sub.id},
+            {"subscriptionId", subId},
             {"epoch", epoch},
             {"sampleRate", sampleRate},
             {"channels", channels},
@@ -2943,26 +2997,32 @@ namespace {
             pfc::stringcvt::string_wide_from_utf8(additionalData.dump().c_str()).get_ptr();
         hr = next->PostReadOnly(host.GetWebView(), additionalDataJson);
         if (FAILED(hr)) {
-            FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", sub.id.c_str(),
+            FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", subId.c_str(),
                                " post failed hr=0x", pfc::format_hex(static_cast<std::uint32_t>(hr), 8));
             return "post-failed";
         }
 
+        // Re-locate subscription by subId after outbound COM call to prevent UAF on STA reentrancy.
+        if (state.shuttingDown) return nullptr;
+        idxOpt = FindPcmStreamIndexById(subId);
+        if (!idxOpt) return nullptr;
+        PcmStreamSubscription& sub = *state.subscriptions[*idxOpt];
         const std::uint32_t endedEpoch = sub.epoch;
+        const HWND subHwnd = sub.hwnd;
         ClosePcmStreamBuffer(sub);
         sub.buffer = std::move(next);
         sub.epoch = epoch;
         sub.sampleRate = sampleRate;
         sub.channels = channels;
         sub.capacityFrames = capacity;
-        FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", sub.id.c_str(),
+        FB2K_console_print("[StreamLifecycle] audio.subscribeStream id=", subId.c_str(),
                            " epoch=", std::to_string(epoch).c_str(), " format=", std::to_string(sampleRate).c_str(),
                            "/", std::to_string(channels).c_str(), " capacityFrames=", std::to_string(capacity).c_str());
         if (endedEpoch > 0) {
             // 换代不发也能靠新缓冲头知道，但 SDK 要靠它释放旧视图（§4.5）
-            if (BridgeCore* bridge = WebViewContext::GetInstance().GetBridge(sub.hwnd)) {
+            if (BridgeCore* bridge = WebViewContext::GetInstance().GetBridge(subHwnd)) {
                 audio::StreamPayload payload;
-                payload.subscriptionId = sub.id;
+                payload.subscriptionId = subId;
                 payload.type = "ended";
                 payload.epoch = endedEpoch;
                 payload.reason = "format-change";
@@ -2985,25 +3045,38 @@ namespace {
         const std::uint32_t channels = chunk.get_channels();
         const double hostTimeMs = HostTimeUnixMs();
         bool endedAny = false;
-        if (frames > 0 && sampleRate > 0 && channels > 0) {
-            for (size_t i = 0; i < state.subscriptions.size();) {
-                PcmStreamSubscription& sub = *state.subscriptions[i];
-                WebViewHost* host = FindPcmPageHost(sub.hwnd);
-                if (const char* stale = StalePcmDocumentReason(host, sub.stamp)) {
-                    EndPcmStream(i, stale);
+        if (frames > 0 && sampleRate > 0 && channels > 0 && !state.subscriptions.empty()) {
+            std::vector<std::string> subIds;
+            subIds.reserve(state.subscriptions.size());
+            for (const auto& sub : state.subscriptions) {
+                subIds.push_back(sub->id);
+            }
+            for (const std::string& subId : subIds) {
+                if (state.shuttingDown) break;
+                auto idx = FindPcmStreamIndexById(subId);
+                if (!idx) continue;
+                PcmStreamSubscription* subPtr = state.subscriptions[*idx].get();
+                WebViewHost* host = FindPcmPageHost(subPtr->hwnd);
+                if (const char* stale = StalePcmDocumentReason(host, subPtr->stamp)) {
+                    EndPcmStream(*idx, stale);
                     endedAny = true;
                     continue;
                 }
-                if (!sub.buffer || sub.sampleRate != sampleRate || sub.channels != channels) {
-                    if (const char* failed = RotatePcmStreamEpoch(sub, *host, sampleRate, channels, hostTimeMs)) {
-                        EndPcmStream(i, failed);
-                        endedAny = true;
+                if (!subPtr->buffer || subPtr->sampleRate != sampleRate || subPtr->channels != channels) {
+                    if (const char* failed = RotatePcmStreamEpoch(subId, *host, sampleRate, channels, hostTimeMs)) {
+                        if (const auto failedIdx = FindPcmStreamIndexById(subId)) {
+                            EndPcmStream(*failedIdx, failed);
+                            endedAny = true;
+                        }
                         continue;
                     }
+                    idx = FindPcmStreamIndexById(subId);
+                    if (!idx) continue;
+                    subPtr = state.subscriptions[*idx].get();
+                    if (!subPtr->buffer) continue;
                 }
-                fb2k_pcm::WriteRingChunk<audio_sample>(sub.buffer->Data(), chunk.get_data(), frames, channels,
+                fb2k_pcm::WriteRingChunk<audio_sample>(subPtr->buffer->Data(), chunk.get_data(), frames, channels,
                                                        hostTimeMs);
-                ++i;
             }
         }
         if (endedAny) SchedulePcmStreamRegistrationSync();
