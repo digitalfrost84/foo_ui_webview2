@@ -57,7 +57,13 @@ param(
     [bool]$IncludeSDK = $true,
     
     [Parameter(Mandatory=$false)]
-    [string]$OutputDir = "dist"
+    [string]$OutputDir = "dist",
+
+    [Parameter(Mandatory=$false)]
+    [string]$PlatformToolset = "",
+
+    [Parameter(Mandatory=$false)]
+    [switch]$StrictAudit = [bool]$env:CI
 )
 
 $ErrorActionPreference = "Stop"
@@ -136,16 +142,22 @@ if (-not $SkipBuild) {
     }
     Write-Host "      使用 MSBuild: $MSBuildPath" -ForegroundColor Gray
 
+    $toolsetArgs = @()
+    if ($PlatformToolset) {
+        $toolsetArgs = @("/p:PlatformToolset=$PlatformToolset")
+        Write-Host "      PlatformToolset: $PlatformToolset" -ForegroundColor Gray
+    }
+
     # 编译 Win32 (x86)
     Write-Host "      编译 Win32 (x86)..." -ForegroundColor Gray
-    & $MSBuildPath $SolutionPath /p:Configuration=$Configuration /p:Platform=Win32 /m /nologo /v:m
+    & $MSBuildPath $SolutionPath /t:foo_ui_webview2 /p:Configuration=$Configuration /p:Platform=Win32 @toolsetArgs /m /nologo /v:m
     if ($LASTEXITCODE -ne 0) {
         throw "Win32 编译失败"
     }
 
     # 编译 x64
     Write-Host "      编译 x64..." -ForegroundColor Gray
-    & $MSBuildPath $SolutionPath /p:Configuration=$Configuration /p:Platform=x64 /m /nologo /v:m
+    & $MSBuildPath $SolutionPath /t:foo_ui_webview2 /p:Configuration=$Configuration /p:Platform=x64 @toolsetArgs /m /nologo /v:m
     if ($LASTEXITCODE -ne 0) {
         throw "x64 编译失败"
     }
@@ -203,10 +215,10 @@ if (Test-Path $X86LoaderPath) {
         Copy-Item $X86LoaderNuGet $TempDir -Force
         Write-Host "      复制 x86 WebView2Loader.dll (从 NuGet)" -ForegroundColor Gray
     } else {
-        Write-Host "      警告: 找不到 x86 WebView2Loader.dll" -ForegroundColor DarkYellow
+        throw "找不到 x86 WebView2Loader.dll: $X86LoaderNuGet"
     }
 } else {
-    Write-Host "      警告: 找不到 x86 WebView2Loader.dll" -ForegroundColor DarkYellow
+    throw "找不到 x86 WebView2Loader.dll（bin 与 packages/Microsoft.Web.WebView2.* 均缺失）"
 }
 
 # 复制 x64 DLL 到 x64 子目录
@@ -224,10 +236,10 @@ if (Test-Path $X64LoaderPath) {
         Copy-Item $X64LoaderNuGet $TempX64Dir -Force
         Write-Host "      复制 x64 WebView2Loader.dll (从 NuGet)" -ForegroundColor Gray
     } else {
-        Write-Host "      警告: 找不到 x64 WebView2Loader.dll" -ForegroundColor DarkYellow
+        throw "找不到 x64 WebView2Loader.dll: $X64LoaderNuGet"
     }
 } else {
-    Write-Host "      警告: 找不到 x64 WebView2Loader.dll" -ForegroundColor DarkYellow
+    throw "找不到 x64 WebView2Loader.dll（bin 与 packages/Microsoft.Web.WebView2.* 均缺失）"
 }
 
 # 可选: 复制前端资源
@@ -393,11 +405,19 @@ if ($IncludeSDK) {
         $SdkTargetDir = Join-Path $SdkTempDir "sdk"
         Copy-Item $SdkSourceDir $SdkTargetDir -Recurse -Force
 
-        # 排除依赖安装目录。node_modules 可由 package.json 完整重建，属于本机
-        # 安装产物而非源码：收进 ZIP 会让包体从 1.12 MB 膨胀到 19.85 MB，
+        if (-not (Test-Path (Join-Path $SdkTargetDir "dist\bridge.js")) -or
+            -not (Test-Path (Join-Path $SdkTargetDir "dist\index.d.ts"))) {
+            if (Test-Path $SdkTempDir) {
+                Remove-Item $SdkTempDir -Recurse -Force
+            }
+            throw "sdk/dist build outputs missing (dist/bridge.js, dist/index.d.ts). Run 'npm --prefix sdk run build' before packaging."
+        }
+
+        # 排除依赖安装目录与测试/构建缓存目录。node_modules 可由 package.json 完整重建，
+        # 属于本机安装产物而非源码：收进 ZIP 会让包体从 ~1 MB 膨胀到 ~20 MB，
         # 超出 audit_fb2k_component.ps1 的 5 MB SDK 预算（size_regression）。
         # 先删目录再跑文件模式扫描，避免遍历上千个依赖文件。
-        $SdkExcludeDirs = @("node_modules")
+        $SdkExcludeDirs = @("node_modules", "__tests__", ".tsup")
         foreach ($dirName in $SdkExcludeDirs) {
             Get-ChildItem $SdkTargetDir -Recurse -Directory -Filter $dirName -Force |
                 Sort-Object { $_.FullName.Length } -Descending |
@@ -407,9 +427,9 @@ if ($IncludeSDK) {
         }
 
         # 排除测试文件和非发布文件
-        $SdkExcludePatterns = @("test_*", "*.test.*", "*.tgz", "*.zip")
+        $SdkExcludePatterns = @("test_*", "*.test.*", "vitest.*", "*.map", ".eslintcache", "*.tgz", "*.zip")
         foreach ($pattern in $SdkExcludePatterns) {
-            Get-ChildItem $SdkTargetDir -Recurse -File -Filter $pattern | Remove-Item -Force
+            Get-ChildItem $SdkTargetDir -Recurse -File -Filter $pattern -Force | Remove-Item -Force
         }
 
         $sdkFiles = (Get-ChildItem $SdkTargetDir -Recurse -File).Count
@@ -451,18 +471,27 @@ $AuditScript = Join-Path $ScriptDir "scripts\audit_fb2k_component.ps1"
 if (Test-Path $AuditScript) {
     Write-Host ""
     Write-Host "[Audit] fb2k-component post-build validation..." -ForegroundColor Yellow
-    $auditArgs = @{ Package = $PackagePath }
+    $auditArgs = @{ Package = $PackagePath; Strict = [bool]$StrictAudit }
     if ($IncludeSDK -and $SdkZipPath -and (Test-Path $SdkZipPath)) {
         $auditArgs.SdkZip = $SdkZipPath
     }
-    try {
+    if ($StrictAudit) {
         & $AuditScript @auditArgs
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "[Audit] non-zero exit (warn-only mode): $LASTEXITCODE" -ForegroundColor DarkYellow
+            throw "fb2k-component post-build audit failed ($LASTEXITCODE)"
         }
-    } catch {
-        Write-Host "[Audit] script error: $($_.Exception.Message)" -ForegroundColor Red
+    } else {
+        try {
+            & $AuditScript @auditArgs
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[Audit] non-zero exit (warn-only mode): $LASTEXITCODE" -ForegroundColor DarkYellow
+            }
+        } catch {
+            Write-Host "[Audit] script error: $($_.Exception.Message)" -ForegroundColor Red
+        }
     }
+} elseif ($StrictAudit) {
+    throw "scripts/audit_fb2k_component.ps1 not found under StrictAudit"
 } else {
     Write-Host "[Audit] scripts/audit_fb2k_component.ps1 not found, skip" -ForegroundColor DarkGray
 }

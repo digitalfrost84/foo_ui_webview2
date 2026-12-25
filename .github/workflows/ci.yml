@@ -7,6 +7,7 @@ on:
     branches: [main]
   release:
     types: [published]
+  workflow_dispatch:
 
 # Cancel previous runs on the same ref.
 concurrency:
@@ -244,10 +245,10 @@ jobs:
           name: clang-tidy-report
           path: clang-tidy-report.txt
 
-  # Release gate: produce the .fb2k-component package.
+  # Release / main / manual gate: produce the .fb2k-component package.
   package:
     name: "Package (.fb2k-component)"
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: windows-latest
     needs: [build, sdk]
     steps:
@@ -261,6 +262,18 @@ jobs:
             -replace '\.\./foobar2000/', '../foobar2000_sdk/foobar2000/' |
             Set-Content lib/columns_ui-sdk/ui_extension.h
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: sdk/package-lock.json
+
+      - name: Install and build SDK dist
+        working-directory: sdk
+        run: |
+          npm ci
+          npm run build
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v3
 
@@ -268,10 +281,12 @@ jobs:
         run: nuget restore ${{ env.SOLUTION }}
 
       - name: Build package
-        run: .\build-package.ps1 -Configuration Release
+        run: .\build-package.ps1 -Configuration Release -PlatformToolset v143
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v6
         with:
           name: fb2k-component
-          path: dist/*.fb2k-component
+          path: |
+            dist/*.fb2k-component
+            dist/*-sdk-*.zip

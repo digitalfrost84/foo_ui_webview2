@@ -205,9 +205,26 @@ if ($SdkZip -and (Test-Path $SdkZip)) {
             Reason = "$sdkSizeMB MB exceeds SDK budget $MaxSdkSizeMB MB"
         }
     }
-    # Forbidden patterns for SDK ZIP (looser; only PDB / test fixtures)
+    $sdkNamesSet = @{}
+    foreach ($e in $sdkEntries) { $sdkNamesSet[$e.Name] = $true }
+    foreach ($reqSdk in @("sdk/dist/bridge.js", "sdk/dist/index.d.ts")) {
+        if (-not $sdkNamesSet.ContainsKey($reqSdk)) {
+            $violations += [PSCustomObject]@{
+                Kind = "missing_required"
+                Target = "sdk-zip"
+                File = $reqSdk
+                Reason = "required built SDK entrypoint missing from SDK ZIP"
+            }
+        }
+    }
+    # Forbidden patterns for SDK ZIP (PDB, sourcemaps, test files/directories, vitest config)
     foreach ($e in $sdkEntries) {
-        if ($e.Name -match "\.pdb$" -or $e.Name -match "_test\." -or $e.Name -match "[\\/]tests?[\\/]") {
+        if ($e.Name -match "\.pdb$" -or
+            $e.Name -match "\.map$" -or
+            $e.Name -match "_test\." -or
+            $e.Name -match "\.test\." -or
+            $e.Name -match "(^|/)vitest\." -or
+            $e.Name -match "[\\/](__tests__|tests?|\.tsup|node_modules)[\\/]") {
             $violations += [PSCustomObject]@{
                 Kind = "forbidden_file"
                 Target = "sdk-zip"
