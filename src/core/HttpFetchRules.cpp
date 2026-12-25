@@ -99,12 +99,17 @@ std::string RemoveDotSegments(std::string_view path) {
 }
 
 bool IsPrivateIpv4(const std::uint8_t* b) {
+    // RFC 2544 benchmarking (198.18.0.0/15, TUN Fake-IP proxies) and RFC 6598 shared address space stay excluded per upstream contract.
     return b[0] == 0 ||                                  // 0.0.0.0/8
            b[0] == 10 ||                                 // 10.0.0.0/8
            b[0] == 127 ||                                // 127.0.0.0/8
            (b[0] == 169 && b[1] == 254) ||               // 169.254.0.0/16
            (b[0] == 172 && (b[1] & 0xF0) == 16) ||       // 172.16.0.0/12
+           (b[0] == 192 && b[1] == 0 && b[2] == 0) ||    // 192.0.0.0/24 (IETF protocol assignments)
+           (b[0] == 192 && b[1] == 0 && b[2] == 2) ||    // 192.0.2.0/24 (TEST-NET-1)
            (b[0] == 192 && b[1] == 168) ||               // 192.168.0.0/16
+           (b[0] == 198 && b[1] == 51 && b[2] == 100) || // 198.51.100.0/24 (TEST-NET-2)
+           (b[0] == 203 && b[1] == 0 && b[2] == 113) ||  // 203.0.113.0/24 (TEST-NET-3)
            b[0] >= 224;                                  // 224.0.0.0/4 组播与 240.0.0.0/4 保留
 }
 
@@ -226,8 +231,19 @@ std::optional<std::string> ResolveReference(std::string_view base, std::string_v
 bool IsPrivateAddress(const IpAddress& address) {
     if (const std::uint8_t* v4 = Ipv4Of(address)) return IsPrivateIpv4(v4);
     const std::uint8_t* b = address.bytes;
+    if (AllZero(b, 8) && b[8] == 0xFF && b[9] == 0xFF && b[10] == 0x00 && b[11] == 0x00) {
+        return true;                                          // ::ffff:0:0:0/96 IPv4-translated
+    }
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B && b[4] == 0x00 && b[5] == 0x01) {
+        return true;                                          // 64:ff9b:1::/48 local-use NAT64
+    }
+    if (b[0] == 0x01 && b[1] == 0x00 && AllZero(b + 2, 6)) return true;  // 100::/64 discard-only
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) return true;  // 2001::/32 Teredo
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return true;  // 2001:db8::/32 documentation
     if ((b[0] & 0xFE) == 0xFC) return true;                  // fc00::/7
     if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;  // fe80::/10
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0xC0) return true;  // fec0::/10 deprecated site-local
+    if (b[0] == 0xFF) return true;                           // ff00::/8 multicast
     return false;
 }
 

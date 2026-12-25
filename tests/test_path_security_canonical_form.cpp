@@ -179,6 +179,22 @@ TEST(PathSecurityCanonicalForm, MissingPathShortNameAlsoSurvivesOnSystemDrive) {
 // Failure fallback: original value, no throw
 // ============================================
 
+TEST(PathSecurityCanonicalForm, LongPathPastMaxPathResolvesInsteadOfFailingClosed) {
+    // Paths between 260 and 32760 characters are valid under Win32 extended-length
+    // rules and must resolve cleanly through TryResolveToCanonicalForm (stripping
+    // the internal \\?\ prefix on return) so FileApi's ownFO-26/FO-30 handlers
+    // and foobar2000's native >259-char media IO remain reachable.
+    const fs::path tmp = fs::temp_directory_path();
+    std::wstring longSubdir(220, L'p');
+    const std::wstring input = (tmp / longSubdir / L"very_long_track_title_past_max_path.flac").wstring();
+    ASSERT_GE(input.size(), static_cast<size_t>(MAX_PATH));
+
+    const auto out = path_canonical::TryResolveToCanonicalForm(input, OtherDriveThan(input[0]));
+    ASSERT_TRUE(out.has_value());
+    EXPECT_FALSE(out->starts_with(L"\\\\?\\"));
+    EXPECT_TRUE(out->ends_with(L"\\very_long_track_title_past_max_path.flac"));
+}
+
 TEST(PathSecurityCanonicalForm, OverlongPathFallsBackToOriginalValueWithoutThrowing) {
     // A path beyond the 32767-char NT limit makes fs::exists / weakly_canonical
     // report ERROR_FILENAME_EXCED_RANGE, which MSVC's STL does not classify as
@@ -189,6 +205,8 @@ TEST(PathSecurityCanonicalForm, OverlongPathFallsBackToOriginalValueWithoutThrow
     // (no throw, original value) holds either way.
     std::wstring input = L"C:\\";
     input.append(40000, L'x');
+
+    EXPECT_FALSE(path_canonical::TryResolveToCanonicalForm(input, L'Z').has_value());
 
     std::wstring out;
     EXPECT_NO_THROW(out = path_canonical::ResolveToCanonicalForm(input, L'Z'));

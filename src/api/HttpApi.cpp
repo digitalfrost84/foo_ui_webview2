@@ -229,14 +229,16 @@ namespace {
     hf::Request BuildRequest(const char* method, const std::string& url,
                              const std::optional<std::map<std::string, std::string>>& headers,
                              std::int64_t timeout, const std::string& redirect, bool insecureTls,
-                             std::uint64_t maxBytes) {
+                             std::uint64_t maxBytes, int defaultTimeoutMs = 0) {
         hf::Request request;
         request.method = method;
         request.url = url;
         if (headers) {
             for (const auto& [name, value] : *headers) request.headers.push_back({name, value});
         }
-        if (const int ms = TimeoutMs(timeout); ms > 0) {
+        constexpr int kMaxTimeoutMs = 300'000;
+        const int rawMs = TimeoutMs(timeout);
+        if (const int ms = rawMs <= 0 ? defaultTimeoutMs : (std::min)(rawMs, kMaxTimeoutMs); ms > 0) {
             request.connectTimeout = std::chrono::milliseconds(ms);
             request.idleTimeout = std::chrono::milliseconds(ms);
         }
@@ -316,7 +318,7 @@ namespace {
                     const DeferredResponder& responder) {
         using R = typename P::Result;
         hf::Request built = BuildRequest(method, p.url, p.headers, p.timeout, p.redirect, p.insecureTls,
-                                         kMaxResponseBytes);
+                                         kMaxResponseBytes, 30'000);
         if constexpr (requires(const P& q) { q.body; }) {
             built.body = RequestBody(p.body);
         }
@@ -421,7 +423,8 @@ namespace {
         return CreateParentDirectory(path);
     }
 
-    // 响应体先写进 <path>.part，Commit 时再替换目标文件。没有 Commit 就析构时删除 .part，已有文件保持不变
+    // 响应体先写进 <path>.part（若与并发同目标下载冲突则回退为唯一后缀），Commit 时落盘并替换目标文件。
+    // 没有 Commit 就析构时删除临时文件，已有文件保持不变
     class PartFile {
     public:
         explicit PartFile(std::wstring path) : path_(std::move(path)), part_(path_ + L".part") {}
@@ -432,6 +435,13 @@ namespace {
         bool Open() {
             file_.reset(CreateFileW(part_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
                                     nullptr));
+            if (!file_ && GetLastError() == ERROR_SHARING_VIOLATION) {
+                static std::atomic<std::uint64_t> partSeq{0};
+                part_ = path_ + L".part-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                        std::to_wstring(partSeq.fetch_add(1, std::memory_order_relaxed));
+                file_.reset(CreateFileW(part_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                        nullptr));
+            }
             opened_ = static_cast<bool>(file_);
             if (opened_) return true;
             error_ = "Failed to create output file";
@@ -447,8 +457,9 @@ namespace {
         }
 
         bool Commit() {
+            if (file_) (void)FlushFileBuffers(file_.get());
             file_.reset();
-            if (MoveFileExW(part_.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            if (MoveFileExW(part_.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 committed_ = true;
                 return true;
             }
@@ -467,7 +478,7 @@ namespace {
         }
 
         const std::wstring path_;
-        const std::wstring part_;
+        std::wstring part_;
         wil::unique_hfile file_;
         const char* error_ = nullptr;
         bool opened_ = false;
@@ -511,7 +522,7 @@ namespace {
     void HttpDownload(const ht::DownloadParams& p, const CallerContext& caller,
                       const DeferredResponder& responder) {
         const auto request = std::make_shared<const hf::Request>(
-            BuildRequest("GET", p.url, p.headers, p.timeout, p.redirect, p.insecureTls, kMaxDownloadBytes));
+            BuildRequest("GET", p.url, p.headers, p.timeout, p.redirect, p.insecureTls, kMaxDownloadBytes, 60'000));
         const std::wstring path = PathExpansion::Expand(p.saveTo);
         const std::string requestId = p.async ? GenerateRequestId() : std::string();
         const HWND callerHwnd = caller.callerHwnd;

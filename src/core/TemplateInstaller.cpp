@@ -9,6 +9,8 @@ namespace template_install {
 namespace {
 
 constexpr DWORD kExtractTimeoutMs = 60'000;
+constexpr size_t kMaxTemplateEntries = 10'000;
+constexpr std::uintmax_t kMaxTemplateBytes = 256ull * 1024ull * 1024ull;
 
 struct HandleCloser {
     explicit HandleCloser(HANDLE h) : handle(h) {}
@@ -42,23 +44,48 @@ std::wstring RandomSuffix() {
     return buffer;
 }
 
-bool IsReparsePoint(const fs::path& path) {
+// 仅拒绝名称代理解析点（符号链接、目录联接点、挂载点），允许 OneDrive 云占位文件（IO_REPARSE_TAG_CLOUD）
+bool IsNameSurrogateReparsePoint(const fs::path& path) {
     const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return false;
+    }
+    const HandleCloser h(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                     OPEN_EXISTING,
+                                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!h.handle || h.handle == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+    if (!GetFileInformationByHandleEx(h.handle, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo))) {
+        return true;
+    }
+    return IsReparseTagNameSurrogate(tagInfo.ReparseTag) != 0;
 }
 
 // 遍历 root 下的全部条目，不跟随链接。含符号链接或联接点时为 ReparsePoint，
 // 有条目的规范路径落在 root 之外时为 PathEscape
 std::optional<InstallError> CheckTree(const fs::path& root) {
-    if (IsReparsePoint(root)) return InstallError::ReparsePoint;
+    if (IsNameSurrogateReparsePoint(root)) return InstallError::ReparsePoint;
     std::error_code ec;
     const fs::path base = fs::weakly_canonical(root, ec);
     if (ec) return InstallError::IoFailed;
     fs::recursive_directory_iterator it(root, fs::directory_options::none, ec);
     if (ec) return InstallError::IoFailed;
+    size_t entryCount = 0;
+    std::uintmax_t totalBytes = 0;
     for (; it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (++entryCount > kMaxTemplateEntries) return InstallError::IoFailed;
         const fs::path& entry = it->path();
-        if (IsReparsePoint(entry)) return InstallError::ReparsePoint;
+        if (IsNameSurrogateReparsePoint(entry)) return InstallError::ReparsePoint;
+        if (it->is_regular_file(ec)) {
+            const auto sz = it->file_size(ec);
+            if (!ec) {
+                totalBytes += sz;
+                if (totalBytes > kMaxTemplateBytes) return InstallError::IoFailed;
+            }
+        }
         const fs::path canonical = fs::weakly_canonical(entry, ec);
         if (ec) return InstallError::IoFailed;
         const fs::path relative = canonical.lexically_relative(base);
@@ -141,15 +168,24 @@ InstallResult Install(const fs::path& source, const fs::path& baseDir) {
         if (const auto error = CheckTree(source)) return Failed(*error);
     }
 
+    // 允许用户把 profile\webview-ui 联接 (mklink /J) 到其他盘：解析到真实目标目录后同卷创建暂存目录与落盘
+    fs::create_directories(baseDir, ec);
+    if (ec) return Failed(InstallError::IoFailed);
+    const fs::path resolvedBase = fs::canonical(baseDir, ec);
+    if (ec) return Failed(InstallError::IoFailed);
+    if (*kind == SourceKind::Folder && Contains(source, resolvedBase)) {
+        return Failed(InstallError::IoFailed);
+    }
+
     // 暂存目录以点开头，首选项的模板列表不列出它
-    const fs::path staging = baseDir / (L".staging-" + RandomSuffix());
+    const fs::path staging = resolvedBase / (L".staging-" + RandomSuffix());
     const DirectoryRemover cleanup(staging);
     const fs::path content = staging / L"content";
     fs::create_directories(content, ec);
     if (ec) return Failed(InstallError::IoFailed);
 
     if (*kind == SourceKind::Folder) {
-        fs::copy(source, content, fs::copy_options::recursive, ec);
+        fs::copy(source, content, fs::copy_options::recursive | fs::copy_options::skip_symlinks, ec);
         if (ec) return Failed(InstallError::IoFailed);
     } else if (const auto error = ExtractZip(source, staging)) {
         return Failed(*error);
@@ -158,10 +194,10 @@ InstallResult Install(const fs::path& source, const fs::path& baseDir) {
 
     const auto root = LocateThemeRoot(content);
     if (!root) return Failed(InstallError::NoIndexHtml);
-    const auto name = UniqueName(baseDir, SanitizeName(BaseNameOf(source, *kind)));
+    const auto name = UniqueName(resolvedBase, SanitizeName(BaseNameOf(source, *kind)));
     if (!name) return Failed(InstallError::IoFailed);
     // 不带 MOVEFILE_REPLACE_EXISTING：目标在此期间被别处建出时失败，不覆盖。暂存目录与目标同卷
-    const fs::path target = baseDir / *name;
+    const fs::path target = resolvedBase / *name;
     if (!MoveFileExW(root->c_str(), target.c_str(), 0)) return Failed(InstallError::IoFailed);
     return {std::nullopt, *name};
 }

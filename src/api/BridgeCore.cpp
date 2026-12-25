@@ -258,8 +258,12 @@ void BridgeCore::HandleMessage(const std::wstring& message, WebViewHost* respons
         // Extract fields - id can be number or string
         std::string id;
         if (msg.contains("id")) {
-            if (msg["id"].is_number()) {
-                id = std::to_string(msg["id"].get<int>());
+            if (msg["id"].is_number_unsigned()) {
+                id = std::to_string(msg["id"].get<uint64_t>());
+            } else if (msg["id"].is_number_integer()) {
+                id = std::to_string(msg["id"].get<int64_t>());
+            } else if (msg["id"].is_number()) {
+                id = msg["id"].dump();
             } else if (msg["id"].is_string()) {
                 id = msg["id"].get<std::string>();
             }
@@ -289,7 +293,8 @@ void BridgeCore::HandleMessage(const std::wstring& message, WebViewHost* respons
             params = *it;
         }
         
-        // 注入调用者上下文到 params
+        // Always strip client-supplied _callerHwnd before conditional host injection.
+        params.erase("_callerHwnd");
         if (callerHwnd) {
             params["_callerHwnd"] = reinterpret_cast<intptr_t>(callerHwnd);
         }
@@ -323,11 +328,13 @@ void BridgeCore::HandleMessage(const std::wstring& message, WebViewHost* respons
         }
 
         if (!methodFound) {
-            // Send error on main thread to avoid threading issues
-            fb2k::inMainThread([this, id, method, responseTarget]() {
-                SendError(id, -32601, "Method not found: " + method, responseTarget,
-                          ApiErrorCode::METHOD_NOT_FOUND, method);
-            });
+            if (!id.empty()) {
+                // Send error on main thread to avoid threading issues
+                fb2k::inMainThread([this, id, method, responseTarget]() {
+                    SendError(id, -32601, "Method not found: " + method, responseTarget,
+                              ApiErrorCode::METHOD_NOT_FOUND, method);
+                });
+            }
             return;
         }
         
@@ -343,8 +350,18 @@ void BridgeCore::HandleMessage(const std::wstring& message, WebViewHost* respons
             return;
         }
 
-        // Execute on main thread (foobar2000 SDK requirement)
-        fb2k::inMainThread([this, id, method, handler, params, pathArgument, responseTarget]() {
+        // Execute on main thread (foobar2000 SDK requirement), fenced by DocumentStamp
+        // so navigation between WebMessageReceived and main-thread dispatch cannot run stale side effects.
+        std::function<bool()> isCurrentDoc;
+        if (responseTarget) {
+            const auto stamp = responseTarget->CaptureDocument();
+            isCurrentDoc = [responseTarget, stamp]() {
+                return WebViewContext::GetInstance().IsLiveHost(responseTarget) &&
+                       responseTarget->IsCurrentDocument(stamp);
+            };
+        }
+        fb2k::inMainThread([this, id, method, handler, params, pathArgument, responseTarget, isCurrentDoc = std::move(isCurrentDoc)]() {
+            if (isCurrentDoc && !isCurrentDoc()) return;
             DispatchApiCall(id, method, handler, params, pathArgument, responseTarget);
         });
 
@@ -431,33 +448,40 @@ void BridgeCore::DispatchDeferredApiCall(const std::string& method,
 // 行为，页面侧 id 由自增计数器产生不会命中这些形态，收紧反而是可观测契约变化。
 json BridgeCore::NormalizeResponseId(const std::string& id) {
     try {
-        return json(std::stoi(id));
+        return json(std::stoll(id));
     } catch (...) {
         return json(id);
     }
 }
 
 void BridgeCore::SendResponse(const std::string& id, json result, WebViewHost* target) {
+    if (target && !WebViewContext::GetInstance().IsLiveHost(target)) {
+        console::printf("[Bridge] SendResponse dropped: target WebViewHost no longer live (id=%s)", id.c_str());
+        return;
+    }
+
     json response;
     response["type"] = "response";
     response["id"] = NormalizeResponseId(id);
     // move 而非拷贝：形参按值接过所有权后，此处再拷贝就等于前面白让一场
     response["result"] = std::move(result);
 
+    std::string jsonStr;
+    try {
+        jsonStr = response.dump();
+    } catch (const std::exception& e) {
+        console::printf("[Bridge] SendResponse serialization failed (id=%s): %s", id.c_str(), e.what());
+        SendError(id, -32603, std::string("Response serialization failed: ") + e.what(),
+                  target, ApiErrorCode::INTERNAL_ERROR);
+        return;
+    }
+
     // 如果指定了 target，直接发送到该 WebView；否则使用默认的 webView_
     if (target) {
-        // 存活校验：target 是 HandleMessage 时捕获的裸指针，经主线程回调延迟执行。
-        // WebView 崩溃重建（browserProcessExited）会在请求与响应之间销毁旧 host，
-        // 悬垂指针解引用曾致 AV（failure_00000195）。目标页面已死，响应丢弃即可。
-        if (!WebViewContext::GetInstance().IsLiveHost(target)) {
-            console::printf("[Bridge] SendResponse dropped: target WebViewHost no longer live (id=%s)", id.c_str());
-            return;
-        }
-        std::string jsonStr = response.dump();
         std::wstring wideStr = Utf8ToWide(jsonStr);
         target->PostMessage(wideStr);
     } else {
-        SendToWeb(response);
+        SendRawToWeb(jsonStr);
     }
 }
 
@@ -522,12 +546,7 @@ void BridgeCore::SendError(const std::string& id, int /*numericCode*/, const std
                             WebViewHost* target, const char* errorCode, const std::string& method) {
     json response;
     response["type"] = "response";
-    // Convert id back to number if possible
-    try {
-        response["id"] = std::stoi(id);
-    } catch (...) {
-        response["id"] = id;
-    }
+    response["id"] = NormalizeResponseId(id);
     response["error"] = message;  // JS expects error as string
     // 统一 error code 字段（失败信封契约，见 ErrorEnvelope.h）
     if (errorCode && errorCode[0] != '\0') {
@@ -541,6 +560,7 @@ void BridgeCore::SendError(const std::string& id, int /*numericCode*/, const std
         method
     );
     
+    const std::string jsonStr = response.dump(-1, ' ', false, json::error_handler_t::replace);
     // 如果指定了 target，直接发送到该 WebView；否则使用默认的 webView_
     if (target) {
         // 与 SendResponse 同一守卫：目标 host 已随 WebView 重建销毁时丢弃错误响应。
@@ -548,11 +568,10 @@ void BridgeCore::SendError(const std::string& id, int /*numericCode*/, const std
             console::printf("[Bridge] SendError dropped: target WebViewHost no longer live (id=%s)", id.c_str());
             return;
         }
-        std::string jsonStr = response.dump();
         std::wstring wideStr = Utf8ToWide(jsonStr);
         target->PostMessage(wideStr);
     } else {
-        SendToWeb(response);
+        SendRawToWeb(jsonStr);
     }
 }
 
@@ -695,7 +714,7 @@ void BridgeCore::EmitEvent(const std::string& event, const json& data) {
         std::lock_guard lock(mutex_);
         webView = webView_;
     }
-    if (!webView) return;
+    if (!webView || !WebViewContext::GetInstance().IsLiveHost(webView)) return;
 
     webView->PostEventMessage(event, Utf8ToWide(message.dump()));
 }
@@ -707,7 +726,7 @@ void BridgeCore::SendToWeb(const json& message) {
         webView = webView_;
     }
 
-    if (!webView) return;
+    if (!webView || !WebViewContext::GetInstance().IsLiveHost(webView)) return;
 
     std::string jsonStr = message.dump();
     std::wstring wideStr = Utf8ToWide(jsonStr);
@@ -724,7 +743,7 @@ void BridgeCore::SendRawToWeb(const std::string& messageUtf8) {
         webView = webView_;
     }
 
-    if (!webView) return;
+    if (!webView || !WebViewContext::GetInstance().IsLiveHost(webView)) return;
 
     std::wstring wideStr = Utf8ToWide(messageUtf8);
 
@@ -775,7 +794,12 @@ static std::optional<PathSecurity::GrantNeed> GrantNeedOf(SecurityLevel level) {
     return std::nullopt;
 }
 
-static bool ValidateByLevel(const std::wstring& expanded, SecurityLevel level, std::wstring& errorMsg) {
+static bool IsFileReadMethod(std::string_view methodName) {
+    return methodName.starts_with("file.") || methodName == "http.fetch";
+}
+
+static bool ValidateByLevel(const std::wstring& expanded, SecurityLevel level,
+                            std::string_view methodName, std::wstring& errorMsg) {
     auto& ps = PathSecurity::Instance();
     switch (level) {
         case SecurityLevel::None:
@@ -785,7 +809,9 @@ static bool ValidateByLevel(const std::wstring& expanded, SecurityLevel level, s
         case SecurityLevel::Write:
             return ps.ValidateWritePath(expanded, errorMsg);
         case SecurityLevel::MediaRead:
-            return ps.ValidateMediaAccess(expanded, errorMsg);
+            return IsFileReadMethod(methodName)
+                       ? ps.ValidateFileReadAccess(expanded, errorMsg)
+                       : ps.ValidateMediaAccess(expanded, errorMsg);
         case SecurityLevel::MediaWrite:
             return ps.ValidateMediaWriteAccess(expanded, errorMsg);
         case SecurityLevel::FileWrite:
@@ -799,9 +825,9 @@ static bool ValidateByLevel(const std::wstring& expanded, SecurityLevel level, s
 
 // 对单条路径按 SecurityLevel 校验; 未通过时再看调用页面有没有这条路径的对话框授权
 static bool ValidateSinglePath(const std::wstring& rawPath, SecurityLevel level, const PathCaller& caller,
-                               std::wstring& errorMsg) {
+                               std::string_view methodName, std::wstring& errorMsg) {
     const std::wstring expanded = ExpandPathVariables(rawPath);
-    if (ValidateByLevel(expanded, level, errorMsg)) return true;
+    if (ValidateByLevel(expanded, level, methodName, errorMsg)) return true;
     const auto need = GrantNeedOf(level);
     if (need && PathSecurity::Instance().IsGranted(caller.host, caller.origin, expanded, *need)) {
         errorMsg.clear();
@@ -825,7 +851,7 @@ static ValidationResult ValidateNestedArrayParam(const json& val,
     for (size_t i = 0; i < val.size(); ++i) {
         if (spec.stringElements && val[i].is_string()) {
             std::wstring errorMsg;
-            if (!ValidateSinglePath(Utf8ToWide(val[i].get<std::string>()), spec.level, caller, errorMsg)) {
+            if (!ValidateSinglePath(Utf8ToWide(val[i].get<std::string>()), spec.level, caller, methodName, errorMsg)) {
                 result.success = false;
                 result.errorMsg = methodName + ": path security denied for " + spec.paramKey + "[" + std::to_string(i) + "]: " + WideToUtf8(errorMsg);
                 return result;
@@ -853,7 +879,7 @@ static ValidationResult ValidateNestedArrayParam(const json& val,
         }
         std::wstring wpath = Utf8ToWide(val[i][spec.nestedKey].get<std::string>());
         std::wstring errorMsg;
-        if (!ValidateSinglePath(wpath, spec.level, caller, errorMsg)) {
+        if (!ValidateSinglePath(wpath, spec.level, caller, methodName, errorMsg)) {
             result.success = false;
             result.errorMsg = methodName + ": path security denied for " + spec.paramKey + "[" + std::to_string(i) + "]." + spec.nestedKey + ": " + WideToUtf8(errorMsg);
             return result;
@@ -886,7 +912,7 @@ static ValidationResult ValidateArrayParam(const json& val,
         std::string pathUtf8 = val[i].get<std::string>();
         std::wstring wpath = Utf8ToWide(pathUtf8);
         std::wstring errorMsg;
-        if (!ValidateSinglePath(wpath, spec.level, caller, errorMsg)) {
+        if (!ValidateSinglePath(wpath, spec.level, caller, methodName, errorMsg)) {
             if (spec.skipInvalid) { result.skippedIndices.push_back(i); continue; }
             // 只回显参数位置与拒因，不含路径本体（路径不得写入错误 payload）
             result.success = false;
@@ -915,7 +941,7 @@ static ValidationResult ValidateScalarParam(const json& val,
     }
     std::wstring wpath = Utf8ToWide(val.get<std::string>());
     std::wstring errorMsg;
-    if (!ValidateSinglePath(wpath, spec.level, caller, errorMsg)) {
+    if (!ValidateSinglePath(wpath, spec.level, caller, methodName, errorMsg)) {
         result.success = false;
         result.errorMsg = methodName + ": path security denied for '" + spec.paramKey + "': " + WideToUtf8(errorMsg);
         return result;

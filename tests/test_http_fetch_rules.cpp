@@ -285,3 +285,21 @@ TEST(HttpFetchRules, LogTargetDropsPathQueryAndUserInfo) {
     EXPECT_EQ(hf::LogTarget("http://[::1]:11434/api"), "http://[::1]:11434");
     EXPECT_EQ(hf::LogTarget("not a url"), "(invalid URL)");
 }
+
+TEST(HttpFetchRules, AdditionalSpecialPurposeRanges) {
+    EXPECT_TRUE(hf::IsPrivateAddress(V4(192, 0, 0, 1)));
+    EXPECT_TRUE(hf::IsPrivateAddress(V4(192, 0, 2, 1)));
+    EXPECT_TRUE(hf::IsPrivateAddress(V4(198, 51, 100, 1)));
+    EXPECT_TRUE(hf::IsPrivateAddress(V4(203, 0, 113, 1)));
+
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0, 0, 0, 0, 0xffff, 0, 0x7f00, 0x0001})));
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 1})));
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0x0100, 0, 0, 0, 0, 0, 0, 1})));
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0x2001, 0x0000, 0, 0, 0, 0, 0, 1})));
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0x2001, 0x0db8, 0, 0, 0, 0, 0, 1})));
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0xfec0, 0, 0, 0, 0, 0, 0, 1})));
+    EXPECT_TRUE(hf::IsPrivateAddress(V6({0xff02, 0, 0, 0, 0, 0, 0, 1})));
+
+    // TUN Fake-IP (198.18.0.0/15) mapped into IPv6 also remains unblocked.
+    EXPECT_FALSE(hf::IsPrivateAddress(V6({0, 0, 0, 0, 0, 0xffff, 0xc612, 0x0137})));
+}

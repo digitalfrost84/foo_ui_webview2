@@ -67,8 +67,20 @@ inline std::wstring BaseNameOf(const fs::path& source, SourceKind kind) {
 
 constexpr size_t kMaxNameLength = 48;
 
+inline bool IsReservedDeviceName(const std::string& name) {
+    std::string upper = name;
+    std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
+        upper == "CONIN$" || upper == "CONOUT$") return true;
+    if (upper.size() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) &&
+        upper[3] >= '1' && upper[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
 // 得到满足模板名规则（字母、数字、- 与 _）的名称：其余字符换成 -，合并连续的 -，
-// 去掉首尾的 -，超过 48 个字符时截断。结果为空时取 theme
+// 去掉首尾的 -，超过 48 个字符时截断。结果为空或为 Windows 保留设备名时取 theme
 inline std::string SanitizeName(const std::wstring& base) {
     std::string out;
     for (const wchar_t c : base) {
@@ -80,7 +92,8 @@ inline std::string SanitizeName(const std::wstring& base) {
     }
     if (out.size() > kMaxNameLength) out.resize(kMaxNameLength);
     while (!out.empty() && out.back() == '-') out.pop_back();
-    return out.empty() ? "theme" : out;
+    if (out.empty() || IsReservedDeviceName(out)) return "theme";
+    return out;
 }
 
 // 与首选项“应用”同一判据：index.html 是大小大于 0 的常规文件

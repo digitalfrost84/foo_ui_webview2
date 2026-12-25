@@ -59,6 +59,7 @@ namespace {
 // steps can admit the same path, and a reordering that changed which one fires
 // would otherwise pass unnoticed.
 enum class Admission {
+    PortableUnresolved,
     BlacklistRejected,
     WriteWhitelist,
     UserFolder,
@@ -80,6 +81,8 @@ enum class Admission {
 // independent flag would let a test assert a combination the real chain
 // cannot produce.
 struct Facts {
+    bool isPortableFileRelative = false;
+    bool portableResolvedOnMainThread = true;
     bool blacklisted = false;
     bool inWriteWhitelist = false;
     bool inUserFolder = false;  // read-whitelisted user folder, outside the executable's folder
@@ -96,6 +99,9 @@ struct Facts {
 
 // Reimpl of ValidateMediaWriteAccess, in source order.
 Admission RunMediaWriteChain(const Facts& f) {
+    if (f.isPortableFileRelative && !f.portableResolvedOnMainThread) {
+        return Admission::PortableUnresolved;
+    }
     if (f.blacklisted) return Admission::BlacklistRejected;
     if (f.inWriteWhitelist) return Admission::WriteWhitelist;
     if (f.inLibraryOrPlaylist && f.landingSafe()) return Admission::LibraryOrPlaylist;
@@ -109,6 +115,9 @@ Admission RunMediaWriteChain(const Facts& f) {
 // folders ahead of the latter instead of after library membership, and by not
 // offering sidecar trust.
 Admission RunFileWriteChain(const Facts& f) {
+    if (f.isPortableFileRelative && !f.portableResolvedOnMainThread) {
+        return Admission::PortableUnresolved;
+    }
     if (f.blacklisted) return Admission::BlacklistRejected;
     if (f.inWriteWhitelist) return Admission::WriteWhitelist;
     if (f.inUserFolder) return Admission::UserFolder;
@@ -119,7 +128,9 @@ Admission RunFileWriteChain(const Facts& f) {
 }
 
 bool Admitted(Admission a) {
-    return a != Admission::Denied && a != Admission::BlacklistRejected;
+    return a != Admission::Denied &&
+           a != Admission::BlacklistRejected &&
+           a != Admission::PortableUnresolved;
 }
 
 // Reimpl of ValidateFileRemoveAccess: a user folder itself, or a folder that
@@ -133,6 +144,11 @@ struct RemoveOutcome {
 };
 
 RemoveOutcome RunFileRemoveChain(bool containsUserFolder, const Facts& f) {
+    // PreparePhysicalPath runs before the user-folder check, so an unresolved portable
+    // path is refused before any folder classification.
+    if (f.isPortableFileRelative && !f.portableResolvedOnMainThread) {
+        return {RemoveAdmission::FileWriteChain, Admission::PortableUnresolved};
+    }
     if (containsUserFolder) return {RemoveAdmission::UserFolderRejected, Admission::Denied};
     return {RemoveAdmission::FileWriteChain, RunFileWriteChain(f)};
 }
@@ -145,7 +161,8 @@ bool IsPathPrefixOf(const std::wstring& prefix, const std::wstring& path) {
     const wchar_t last = prefix.back();
     if (last == L'\\' || last == L'/') return true;
     const wchar_t next = path[prefix.size()];
-    return next == L'\\' || next == L'/';
+    // ':' bounds an alternate data stream suffix (mirrors PathSecurity::IsPathPrefixOf).
+    return next == L'\\' || next == L'/' || next == L':';
 }
 
 bool ContainsUserFolder(const std::wstring& realPath, const std::vector<std::wstring>& userFolders) {
@@ -208,12 +225,45 @@ ReadAdmission RunMediaReadChain(const ReadFacts& f) {
     return ReadAdmission::Denied;
 }
 
+// Reimpl of PathSecurity::ApplyMediaReadRules vs ApplyReadRules for local
+// system-drive paths: MediaRead enforces the protected-directory blacklist
+// without requiring the hardcoded C:\ user-folder whitelist, while generic
+// Read (file.read/list/copy) keeps the whitelist intact.
+bool ApplyMediaReadRulesLocal(bool onSystemDrive, bool blacklisted) {
+    if (!onSystemDrive) return true;
+    return !blacklisted;
+}
+
+bool ApplyReadRulesLocal(bool onSystemDrive, bool blacklisted, bool inWhitelist) {
+    if (!onSystemDrive) return true;
+    if (blacklisted) return false;
+    return inWhitelist;
+}
+
 // Reimpl of PathSecurity::IsOnNonSystemVolume, the single predicate behind
 // Facts::onNonSystemVolume. The resolution pipeline tags its output Local or
 // RemoteShare; a remote share is a non-system volume by definition, a local
 // path is one when it carries a drive letter other than the system drive. A
 // virtual-protocol path passes through the pipeline as Local with no drive
 // letter and is therefore not a non-system volume.
+// Read tiers by caller: file.* and http.fetch(bodyFile) use ValidateFileReadAccess
+// (system-drive allow-list), media endpoints use ValidateMediaAccess (deny-list only).
+// Both fall back to library/playlist/watch-folder context.
+enum class ReadCaller { FileApi, Media };
+
+bool IsFileReadCaller(const std::string& methodName) {
+    return methodName.rfind("file.", 0) == 0 || methodName == "http.fetch";
+}
+
+ReadAdmission RunReadByCaller(ReadCaller caller, bool onSystemDrive, bool blacklisted, bool inWhitelist,
+                              ReadFacts context) {
+    context.readRulesPass = caller == ReadCaller::FileApi
+        ? ApplyReadRulesLocal(onSystemDrive, blacklisted, inWhitelist)
+        : ApplyMediaReadRulesLocal(onSystemDrive, blacklisted);
+    context.blacklisted = blacklisted;
+    return RunMediaReadChain(context);
+}
+
 enum class TargetKind { Local, RemoteShare };
 
 bool IsOnNonSystemVolume(TargetKind kind, const std::wstring& path, wchar_t systemDrive) {
@@ -650,4 +700,93 @@ TEST(PathSecurityDialogGrant, RemovalOfAUserFolderIsRefusedEvenWhenGranted) {
     EXPECT_TRUE(IsGranted(grants, 1, "https://theme", L"C:\\Users\\x\\Documents", GrantNeed::Write, userFolders));
     EXPECT_TRUE(IsGranted(grants, 1, "https://theme", L"C:\\Users\\x\\Documents\\old.txt", GrantNeed::Remove,
                           userFolders));
+}
+
+TEST(PathSecurityMediaRead, MediaReadAdmitsNonBlacklistedSystemDrivePathOutsideWhitelist) {
+    // Dragging/adding media from custom C:\ folders outside Windows default
+    // folders or Media Library watch folders must succeed under MediaRead,
+    // while generic Read (file.*) still enforces the system-drive whitelist.
+    EXPECT_TRUE(ApplyMediaReadRulesLocal(/*onSystemDrive=*/true, /*blacklisted=*/false));
+    EXPECT_FALSE(ApplyReadRulesLocal(/*onSystemDrive=*/true, /*blacklisted=*/false, /*inWhitelist=*/false));
+}
+
+TEST(PathSecurityMediaRead, MediaReadStillBlocksProtectedSystemDirectories) {
+    EXPECT_FALSE(ApplyMediaReadRulesLocal(/*onSystemDrive=*/true, /*blacklisted=*/true));
+    ReadFacts f;
+    f.readRulesPass = ApplyMediaReadRulesLocal(/*onSystemDrive=*/true, /*blacklisted=*/true);
+    f.blacklisted = true;
+    EXPECT_EQ(RunMediaReadChain(f), ReadAdmission::Denied);
+}
+
+TEST(PathSecurityWriteTiers, PortableFileRelativeAdmittedOnMainThreadAndDeniedOffMainThread) {
+    Facts onMain;
+    onMain.isPortableFileRelative = true;
+    onMain.portableResolvedOnMainThread = true;
+    onMain.inLibraryOrPlaylist = true;
+    onMain.objectSpellingTrusted = true;
+    EXPECT_EQ(RunMediaWriteChain(onMain), Admission::LibraryOrPlaylist);
+
+    Facts offMain = onMain;
+    offMain.portableResolvedOnMainThread = false;
+    EXPECT_EQ(RunMediaWriteChain(offMain), Admission::PortableUnresolved);
+    EXPECT_EQ(RunFileWriteChain(offMain), Admission::PortableUnresolved);
+}
+
+// ============================================
+// File API reads vs media reads
+// ============================================
+
+TEST(PathSecurityFileRead, FileApiAndFetchCallersUseTheFileReadTier) {
+    EXPECT_TRUE(IsFileReadCaller("file.read"));
+    EXPECT_TRUE(IsFileReadCaller("file.list"));
+    EXPECT_TRUE(IsFileReadCaller("file.copyAsync"));
+    EXPECT_TRUE(IsFileReadCaller("http.fetch"));
+    EXPECT_FALSE(IsFileReadCaller("http.download"));
+    EXPECT_FALSE(IsFileReadCaller("playlist.addLocations"));
+    EXPECT_FALSE(IsFileReadCaller("media.readSubtitleTrack"));
+    EXPECT_FALSE(IsFileReadCaller("filesystem.read"));
+}
+
+TEST(PathSecurityFileRead, FileReadDeniesSystemDrivePathOutsideAllowListWhereMediaReadAdmits) {
+    // e.g. a credential file under the user profile: not deny-listed, not in the read allow-list.
+    EXPECT_EQ(RunReadByCaller(ReadCaller::FileApi, true, false, false, ReadFacts{}), ReadAdmission::Denied);
+    EXPECT_EQ(RunReadByCaller(ReadCaller::Media, true, false, false, ReadFacts{}), ReadAdmission::ReadRules);
+}
+
+TEST(PathSecurityFileRead, FileReadAdmitsAllowListedAndNonSystemDrivePaths) {
+    EXPECT_EQ(RunReadByCaller(ReadCaller::FileApi, true, false, true, ReadFacts{}), ReadAdmission::ReadRules);
+    EXPECT_EQ(RunReadByCaller(ReadCaller::FileApi, false, false, false, ReadFacts{}), ReadAdmission::ReadRules);
+}
+
+TEST(PathSecurityFileRead, FileReadFallsBackToLibraryAndWatchFolderContext) {
+    ReadFacts library;
+    library.inLibraryOrPlaylist = true;
+    EXPECT_EQ(RunReadByCaller(ReadCaller::FileApi, true, false, false, library), ReadAdmission::LibraryOrPlaylist);
+    ReadFacts watch;
+    watch.inTrustedMediaRoots = true;
+    EXPECT_EQ(RunReadByCaller(ReadCaller::FileApi, true, false, false, watch), ReadAdmission::TrustedMediaRoots);
+}
+
+TEST(PathSecurityFileRead, BothTiersDenyBlacklistedSystemDirectoriesWithoutTrustedSpelling) {
+    ReadFacts library;
+    library.inLibraryOrPlaylist = true;
+    EXPECT_EQ(RunReadByCaller(ReadCaller::FileApi, true, true, true, library), ReadAdmission::Denied);
+    EXPECT_EQ(RunReadByCaller(ReadCaller::Media, true, true, false, library), ReadAdmission::Denied);
+}
+
+TEST(PathSecurityFileRemove, UnresolvedPortablePathIsRefusedBeforeUserFolderCheck) {
+    Facts f;
+    f.isPortableFileRelative = true;
+    f.portableResolvedOnMainThread = false;
+    const auto outcome = RunFileRemoveChain(true, f);
+    EXPECT_EQ(outcome.step, RemoveAdmission::FileWriteChain);
+    EXPECT_EQ(outcome.fileWrite, Admission::PortableUnresolved);
+    EXPECT_FALSE(Admitted(outcome.fileWrite));
+}
+
+TEST(PathSecurityFileRemove, AlternateDataStreamOfAUserFolderIsNotTheFolderItself) {
+    const std::vector<std::wstring> folders{L"E:\\Users\\x\\Documents"};
+    // The stream path is a child of the folder (':' boundary), not the folder or an ancestor.
+    EXPECT_FALSE(ContainsUserFolder(L"E:\\Users\\x\\Documents:stream", folders));
+    EXPECT_TRUE(IsPathPrefixOf(L"E:\\Users\\x\\Documents", L"E:\\Users\\x\\Documents:stream"));
 }

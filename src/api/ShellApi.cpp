@@ -3,11 +3,18 @@
 
 #include "pch.h"
 #include "api/ShellApi.h"
+#include "api/CallerContext.h"
 #include "api/TypedApi.h"
 #include "api/generated/ShellSchema.h"
 #include "domain/PathSecurity.h"  // 安全: 统一路径验证
+#include "utils/MediaReadPath.h"
+#include "utils/PathCanonicalForm.h"
+#include "utils/PathExpansion.h"
+#include "utils/PathProtocolScheme.h"
+#include "utils/SubsongUtils.h"
 #include <ShlObj.h>
 #include <shellapi.h>
+#include <string_view>
 
 namespace {
     namespace sh = api::shell;
@@ -40,9 +47,24 @@ namespace {
     std::wstring QuoteArg(const std::wstring& arg) {
         std::wstring escaped;
         escaped.reserve(arg.size() + 8);
+        size_t backslashes = 0;
         for (wchar_t ch : arg) {
-            if (ch == L'"') escaped.push_back(L'\\');
-            escaped.push_back(ch);
+            if (ch == L'\\') {
+                ++backslashes;
+            } else if (ch == L'"') {
+                escaped.append(backslashes * 2 + 1, L'\\');
+                escaped.push_back(L'"');
+                backslashes = 0;
+            } else {
+                if (backslashes > 0) {
+                    escaped.append(backslashes, L'\\');
+                    backslashes = 0;
+                }
+                escaped.push_back(ch);
+            }
+        }
+        if (backslashes > 0) {
+            escaped.append(backslashes * 2, L'\\');
         }
         return L"\"" + escaped + L"\"";
     }
@@ -61,7 +83,7 @@ namespace {
     // 安全: 路径校验由声明的 @security Read 完成
     //==========================================================================
     api::Result<void> ShellShowInExplorer(const sh::ShowInExplorerParams& params) {
-        std::wstring path = Utf8ToWide(params.path);
+        std::wstring path = PathExpansion::Expand(params.path);
 
         // Use SHOpenFolderAndSelectItems for proper file selection
         PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str());
@@ -74,8 +96,8 @@ namespace {
             }
         }
 
-        // Fallback: use explorer /select,path
-        std::wstring cmd = L"/select,\"" + path + L"\"";
+        // Fallback: use explorer /select,path (quote properly to avoid argument injection)
+        std::wstring cmd = L"/select," + QuoteArg(path);
         HINSTANCE result = ::ShellExecuteW(nullptr, L"open", L"explorer.exe",
             cmd.c_str(), nullptr, SW_SHOWNORMAL);
 
@@ -86,13 +108,84 @@ namespace {
         return api::Fail("Failed to open Explorer", ApiErrorCode::OPERATION_FAILED);
     }
 
+    bool HasUriSchemePrefix(std::wstring_view text) {
+        size_t i = 0;
+        while (i < text.size()) {
+            const wchar_t c = text[i];
+            const bool schemeChar = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                                    (c >= L'0' && c <= L'9') || c == L'+' || c == L'-' || c == L'.';
+            if (!schemeChar) break;
+            ++i;
+        }
+        return i >= 2 && i < text.size() && text[i] == L':';
+    }
+
+    bool IsDevicePath(std::wstring_view p) {
+        const auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+        if (p.size() < 4 || !isSep(p[0])) return false;
+        return (isSep(p[1]) && (p[2] == L'.' || p[2] == L'?') && (isSep(p[3]) || p[3] == L'.')) ||
+               (p[1] == L'?' && p[2] == L'?' && isSep(p[3]));
+    }
+
+    std::wstring ExpandLongPathAllVolumes(const std::wstring& input) {
+        const std::wstring query =
+            path_canonical::detail::IsDriveAbsolute(input) ? (L"\\\\?\\" + input) : input;
+        wchar_t stackBuf[MAX_PATH];
+        const DWORD len = ::GetLongPathNameW(query.c_str(), stackBuf, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return path_canonical::detail::StripExtendedPrefix(std::wstring(stackBuf, len));
+        }
+        if (len >= MAX_PATH) {
+            std::wstring longPath(len, L'\0');
+            const DWORD written = ::GetLongPathNameW(query.c_str(), longPath.data(), len);
+            if (written > 0 && written < len) {
+                longPath.resize(written);
+                return path_canonical::detail::StripExtendedPrefix(std::move(longPath));
+            }
+        }
+        return input;
+    }
+
     //==========================================================================
     // shell.openWith - Open file with default application
     // 安全: 黑名单模式 - 禁止可执行文件
-    // 安全: 路径校验由声明的 @security Read 完成
+    // 安全: 路径校验由声明的 @security MediaRead 完成
     //==========================================================================
-    api::Result<void> ShellOpenWith(const sh::OpenWithParams& params) {
-        std::wstring path = Utf8ToWide(params.path);
+    api::Result<void> ShellOpenWith(const sh::OpenWithParams& params, const CallerContext& caller) {
+        const std::wstring rawExpanded = PathExpansion::Expand(params.path);
+        if (rawExpanded.empty() || rawExpanded.find(L'\0') != std::wstring::npos) {
+            return api::Fail("Invalid file path", ApiErrorCode::INVALID_PATH);
+        }
+
+        // Normalize native, file://, and portable file-relative:// paths while rejecting all
+        // URI/protocol schemes (including colon-only search-ms:, ms-msdt:, shell:, mk:, and >=20-char schemes).
+        const std::wstring trimmed = TrimSpace(rawExpanded);
+        if (path_protocol::IsVirtualOrNetworkProtocol(trimmed) &&
+            !media_read_path::HasFileRelativeScheme(trimmed)) {
+            return api::Fail("Protocol URIs are not allowed in shell.openWith", ApiErrorCode::PERMISSION_DENIED);
+        }
+
+        std::string nativeWithSubsong;
+        if (!SubsongUtils::TryResolveNativeMediaPath(WideToUtf8(rawExpanded), nativeWithSubsong)) {
+            if (HasUriSchemePrefix(trimmed)) {
+                return api::Fail("Protocol URIs are not allowed in shell.openWith", ApiErrorCode::PERMISSION_DENIED);
+            }
+            return api::Fail("Invalid file path", ApiErrorCode::INVALID_PATH);
+        }
+        const std::string nativeBase = SubsongUtils::ParseSubsongPath(nativeWithSubsong).first;
+        if (!media_read_path::IsNativeAbsolute(nativeBase)) {
+            return api::Fail("Invalid file path", ApiErrorCode::INVALID_PATH);
+        }
+        std::wstring path = Utf8ToWide(nativeBase);
+        if (IsDevicePath(path)) {
+            return api::Fail("Device paths are not allowed", ApiErrorCode::PERMISSION_DENIED);
+        }
+        std::wstring securityErr;
+        if (!PathSecurity::Instance().ValidateMediaAccess(path, securityErr) &&
+            !PathSecurity::Instance().IsGranted(caller.callerHwnd, caller.origin, path,
+                                                PathSecurity::GrantNeed::Read)) {
+            return api::Fail(WideToUtf8(securityErr), ApiErrorCode::PERMISSION_DENIED);
+        }
 
         // 安全: 可执行文件黑名单 (核心防线)
         static const std::vector<std::wstring> dangerousExtensions = {
@@ -101,7 +194,11 @@ namespace {
             L".js", L".jse", L".wsf", L".wsh", L".msc",
             // 脚本和安装包
             L".scr", L".pif", L".hta", L".cpl",
-            L".msi", L".msp", L".msu",
+            L".msi", L".msp", L".msu", L".msix", L".appref-ms",
+            L".py", L".pyw", L".chm", L".sct", L".wsc",
+            L".diagcab", L".settingcontent-ms",
+            // 磁盘映像与壳搜索文件
+            L".iso", L".img", L".vhd", L".vhdx", L".library-ms", L".search-ms",
             // 动态库
             L".dll", L".ocx", L".sys", L".drv",
             // 快捷方式 (可指向危险程序)
@@ -111,19 +208,37 @@ namespace {
             L".jar", L".application"
         };
 
-        // 转小写比较
-        std::wstring lowerPath = path;
-        std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), ::towlower);
+        const auto hasDangerousExtension = [](std::wstring inspectPath) {
+            // Strip NTFS ADS suffix (after filename, ignoring drive letter X:) and trailing spaces/dots
+            // that Win32 ShellExecute normalizes away (e.g. "foo.exe ", "foo.bat.", "foo.exe::$DATA").
+            const size_t sepPos = inspectPath.find_last_of(L"\\/");
+            const size_t nameStart = sepPos == std::wstring::npos ? 0 : sepPos + 1;
+            if (const size_t adsColon = inspectPath.find(L':', nameStart > 2 ? nameStart : 2);
+                adsColon != std::wstring::npos) {
+                inspectPath.resize(adsColon);
+            }
+            while (!inspectPath.empty() && (inspectPath.back() == L' ' || inspectPath.back() == L'.')) {
+                inspectPath.pop_back();
+            }
+            std::transform(inspectPath.begin(), inspectPath.end(), inspectPath.begin(), ::towlower);
+            const size_t lowerSep = inspectPath.find_last_of(L"\\/");
+            const size_t dotPos = inspectPath.rfind(L'.');
+            if (dotPos == std::wstring::npos || (lowerSep != std::wstring::npos && dotPos <= lowerSep)) {
+                return false;
+            }
+            const std::wstring ext = inspectPath.substr(dotPos);
+            return std::find(dangerousExtensions.begin(), dangerousExtensions.end(), ext) != dangerousExtensions.end();
+        };
 
-        // 提取扩展名
-        size_t dotPos = lowerPath.rfind(L'.');
-        if (dotPos != std::wstring::npos) {
-            std::wstring ext = lowerPath.substr(dotPos);
-            for (const auto& dangerous : dangerousExtensions) {
-                if (ext == dangerous) {
-                    return api::Fail("Executable files cannot be opened for security reasons",
-                                     ApiErrorCode::PERMISSION_DENIED);
-                }
+        if (hasDangerousExtension(path) || hasDangerousExtension(ExpandLongPathAllVolumes(path))) {
+            return api::Fail("Executable files cannot be opened for security reasons",
+                             ApiErrorCode::PERMISSION_DENIED);
+        }
+        if (auto canonical = path_canonical::TryResolveToCanonicalForm(path, L'\0')) {
+            if (hasDangerousExtension(*canonical) ||
+                hasDangerousExtension(ExpandLongPathAllVolumes(*canonical))) {
+                return api::Fail("Executable files cannot be opened for security reasons",
+                                 ApiErrorCode::PERMISSION_DENIED);
             }
         }
 
@@ -256,21 +371,23 @@ namespace {
     api::Result<sh::SpawnResult> ShellSpawn(const sh::SpawnParams& params) {
         const bool hidden = params.hidden;
         const std::string cwdUtf8 = params.cwd.value_or("");
-        // 声明限定 waitForExitMs >= 0；DWORD 能装下的等待时长封顶，避免溢出。
-        const DWORD waitForExitMs = params.waitForExitMs > static_cast<std::int64_t>(INFINITE - 1)
-            ? INFINITE - 1
-            : static_cast<DWORD>(params.waitForExitMs);
+        // Cap synchronous main-thread wait to 30s so a slow child cannot freeze foobar2000's UI indefinitely.
+        constexpr DWORD kMaxSpawnWaitMs = 30'000;
+        const DWORD waitForExitMs = params.waitForExitMs <= 0
+            ? 0
+            : static_cast<DWORD>((std::min)(params.waitForExitMs, static_cast<std::int64_t>(kMaxSpawnWaitMs)));
 
         std::wstring executable = TrimOuterQuotes(TrimSpace(Utf8ToWide(params.executable)));
         if (executable.empty()) {
             return api::Fail("executable is empty after trim", ApiErrorCode::INVALID_PARAMS);
         }
 
-        // 不限制可执行文件, 理由与安全边界见 ShellExec。下方对绝对路径与 cwd 的
+        // 不限制可执行文件, 理由与安全边界见 ShellExec。下方对显式路径与 cwd 的
         // 校验只约束这两个参数本身, 不限制进程启动后能访问的位置
-
-        // 绝对路径可执行文件需要通过路径安全校验
-        if (IsAbsolutePath(executable)) {
+        const bool hasExplicitPath = executable.find(L'\\') != std::wstring::npos ||
+                                     executable.find(L'/') != std::wstring::npos ||
+                                     IsAbsolutePath(executable);
+        if (hasExplicitPath) {
             std::wstring errorMsg;
             if (!PathSecurity::Instance().ValidatePath(executable, errorMsg)) {
                 return api::Fail(WideToUtf8(L"Access denied: " + errorMsg), ApiErrorCode::PERMISSION_DENIED);
@@ -308,9 +425,6 @@ namespace {
         std::vector<wchar_t> cmdBuffer(cmdLine.begin(), cmdLine.end());
         cmdBuffer.push_back(L'\0');
 
-        const bool hasExplicitPath = executable.find(L'\\') != std::wstring::npos ||
-                                     executable.find(L'/') != std::wstring::npos ||
-                                     IsAbsolutePath(executable);
         LPCWSTR appName = hasExplicitPath ? executable.c_str() : nullptr;
 
         BOOL success = CreateProcessW(

@@ -20,11 +20,46 @@ PathSecurity& PathSecurity::Instance() {
     return instance;
 }
 
+bool PathSecurity::PreparePhysicalPath(const std::wstring& rawPath, std::wstring& accessPath,
+                                       std::wstring& errorMsg) {
+    if (rawPath.empty()) {
+        errorMsg = L"Empty path";
+        return false;
+    }
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Path contains embedded NUL";
+        return false;
+    }
+    try {
+        const std::string input = pfc::stringcvt::string_utf8_from_wide(rawPath.c_str()).get_ptr();
+        const auto prepared = media_read_path::Resolve(input, [](const std::string& relative, std::string& native) {
+            // filesystem_v3 的实现可能来自第三方组件，没有通用的跨线程保证。
+            return core_api::is_main_thread() && SubsongUtils::TryResolveNativeMediaPath(relative, native);
+        });
+        if (prepared.error != nullptr) {
+            errorMsg = pfc::stringcvt::string_wide_from_utf8(prepared.error).get_ptr();
+            return false;
+        }
+        accessPath = pfc::stringcvt::string_wide_from_utf8(prepared.path.c_str()).get_ptr();
+        return true;
+    } catch (const std::exception&) {
+        errorMsg = L"Path validation error";
+        return false;
+    }
+}
+
 bool PathSecurity::ValidatePath(const std::wstring& rawPath, std::wstring& errorMsg) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Path contains embedded NUL";
+        return false;
+    }
     // 虚拟/网络协议早期放行: 不涉及本地文件系统，无需盘符/黑白名单检查
-    if (IsVirtualOrNetworkProtocol(rawPath)) return true;
+    // file-relative:// 指向便携安装相对路径，须解析为物理路径后走本地校验。
+    if (IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath)) return true;
+    std::wstring accessPath;
+    if (!PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
     ResolvedTarget t;
-    if (!PassBasicPathSafetyChecks(rawPath, t, errorMsg)) return false;
+    if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;
     try {
         return ApplyReadRules(t, errorMsg);
     } catch (const std::exception&) {
@@ -34,11 +69,19 @@ bool PathSecurity::ValidatePath(const std::wstring& rawPath, std::wstring& error
 }
 
 bool PathSecurity::ValidateWritePath(const std::wstring& rawPath, std::wstring& errorMsg) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Path contains embedded NUL";
+        return false;
+    }
+    const bool isPureVirtual =
+        IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath);
+    std::wstring accessPath = rawPath;
+    if (!isPureVirtual && !PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
     ResolvedTarget t;
-    if (!PassBasicPathSafetyChecks(rawPath, t, errorMsg)) return false;
+    if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;
     // 虚拟协议跳过读取规则，但仍须通过写白名单。远程共享读取放行并不代表
     // 可写；其 UNC 路径也必须通过后面的写白名单检查。
-    if (!IsVirtualOrNetworkProtocol(rawPath)) {
+    if (!isPureVirtual) {
         try {
             if (!ApplyReadRules(t, errorMsg)) return false;
         } catch (const std::exception&) {
@@ -53,33 +96,38 @@ bool PathSecurity::ValidateWritePath(const std::wstring& rawPath, std::wstring& 
     return false;
 }
 
-bool PathSecurity::ValidateMediaAccess(const std::wstring& rawPath, std::wstring& errorMsg) {
-    std::wstring accessPath;
-    try {
-        if (rawPath.find(L'\0') != std::wstring::npos) {
-            errorMsg = L"Invalid protocol path";
-            return false;
-        }
-        const std::string input = pfc::stringcvt::string_utf8_from_wide(rawPath.c_str()).get_ptr();
-        if (IsVirtualOrNetworkProtocol(rawPath) &&
-            !media_container_path::StartsWith(input, "file-relative://")) return true;
-        const auto prepared = media_read_path::Resolve(input, [](const std::string& relative, std::string& native) {
-            // filesystem_v3 的实现可能来自第三方组件，没有通用的跨线程保证。
-            return core_api::is_main_thread() && SubsongUtils::TryResolveNativeMediaPath(relative, native);
-        });
-        if (prepared.error != nullptr) {
-            errorMsg = pfc::stringcvt::string_wide_from_utf8(prepared.error).get_ptr();
-            return false;
-        }
-        accessPath = pfc::stringcvt::string_wide_from_utf8(prepared.path.c_str()).get_ptr();
-    } catch (const std::exception&) {
-        errorMsg = L"Path validation error";
+bool PathSecurity::ValidateFileReadAccess(const std::wstring& rawPath, std::wstring& errorMsg) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Invalid protocol path";
         return false;
     }
+    if (IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath)) return true;
+    std::wstring accessPath;
+    if (!PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
     ResolvedTarget t;
     if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;   // 基础检查失败 → 硬拒绝, 不再回退
     try {
         if (ApplyReadRules(t, errorMsg)) return true;
+    } catch (const std::exception&) {
+        errorMsg = L"Path validation error";
+        return false;
+    }
+    if (core_api::is_main_thread()) return AdmitByMediaContext(t, rawPath, errorMsg);
+    return AdmitByMediaContextOnMainThread(t, rawPath, errorMsg);
+}
+
+bool PathSecurity::ValidateMediaAccess(const std::wstring& rawPath, std::wstring& errorMsg) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Invalid protocol path";
+        return false;
+    }
+    if (IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath)) return true;
+    std::wstring accessPath;
+    if (!PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
+    ResolvedTarget t;
+    if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;   // 基础检查失败 → 硬拒绝, 不再回退
+    try {
+        if (ApplyMediaReadRules(t, errorMsg)) return true;
     } catch (const std::exception&) {
         errorMsg = L"Path validation error";
         return false;
@@ -161,8 +209,16 @@ bool PathSecurity::AdmitByMediaContext(const ResolvedTarget& t, const std::wstri
 
 bool PathSecurity::ValidateMediaWriteAccess(const std::wstring& rawPath, std::wstring& errorMsg,
                                             const std::wstring& contextMediaPath) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Path contains embedded NUL";
+        return false;
+    }
+    const bool isPureVirtual =
+        IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath);
+    std::wstring accessPath = rawPath;
+    if (!isPureVirtual && !PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
     ResolvedTarget t;
-    if (!PassBasicPathSafetyChecks(rawPath, t, errorMsg)) return false;
+    if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;
     // 黑名单必须最先判, 且判的是解析后的 t.path: 经 junction 指向系统目录的
     // 路径在此被拦下, 后续各步便无需各自防御该绕过通道。
     if (IsInBlacklist(t.path)) {
@@ -174,10 +230,15 @@ bool PathSecurity::ValidateMediaWriteAccess(const std::wstring& rawPath, std::ws
     try {
         TrustQueryMemo memo;
         const auto s = TrustSpellings(t, rawPath);
+        const size_t subPos = rawPath.find(L"|subsong:");
+        const auto landingSafe = [&]() {
+            if (LandingSafeForWrite(memo, t)) return true;
+            return subPos != std::wstring::npos && MemoTrackMember(memo, t.path + rawPath.substr(subPos));
+        };
         // 2. 受信任媒体上下文 (媒体库/播放列表)
-        if (IsItemInLibraryOrPlaylistAny(memo, s) && LandingSafeForWrite(memo, t)) return true;
+        if ((MemoTrackMember(memo, rawPath) || IsItemInLibraryOrPlaylistAny(memo, s)) && landingSafe()) return true;
         // 3. 媒体库监视目录 — 覆盖已落盘但尚未扫描入库的文件
-        if (IsInTrustedMediaRootsAny(memo, s) && LandingSafeForWrite(memo, t)) return true;
+        if (IsInTrustedMediaRootsAny(memo, s) && landingSafe()) return true;
     } catch (const std::exception&) {
         errorMsg = L"Path validation error";
         return false;
@@ -185,13 +246,23 @@ bool PathSecurity::ValidateMediaWriteAccess(const std::wstring& rawPath, std::ws
     // 4. 同目录派生文件信任: 写入路径与受信上下文音频文件在同一父目录。
     // 伴生文件 (.lrc 等) 本身不在库中, 故须以源音频的上下文判定。
     if (!contextMediaPath.empty()) {
-        // 伴生规则原样 (fs::equivalent 按对象比; contextMediaPath 是 fb2k 交来的拼写)
         try {
-            auto writtenDir = std::filesystem::path(t.path).parent_path();
-            auto mediaDir = std::filesystem::path(contextMediaPath).parent_path();
-            if (std::filesystem::equivalent(writtenDir, mediaDir) &&
-                IsItemInLibraryOrPlaylist(contextMediaPath)) {
-                return true;
+            std::wstring resolvedCtx = contextMediaPath;
+            std::wstring ignoredErr;
+            if (!IsVirtualOrNetworkProtocol(contextMediaPath) ||
+                media_read_path::HasFileRelativeScheme(contextMediaPath)) {
+                if (!PreparePhysicalPath(contextMediaPath, resolvedCtx, ignoredErr)) {
+                    resolvedCtx.clear();
+                }
+            }
+            if (!resolvedCtx.empty()) {
+                auto writtenDir = std::filesystem::path(t.path).parent_path();
+                auto mediaDir = std::filesystem::path(StripSubsongSuffix(resolvedCtx)).parent_path();
+                TrustQueryMemo ctxMemo;
+                if (std::filesystem::equivalent(writtenDir, mediaDir) &&
+                    (MemoTrackMember(ctxMemo, contextMediaPath) || MemoTrackMember(ctxMemo, resolvedCtx))) {
+                    return true;
+                }
             }
         } catch (...) {}
     }
@@ -200,14 +271,30 @@ bool PathSecurity::ValidateMediaWriteAccess(const std::wstring& rawPath, std::ws
 }
 
 bool PathSecurity::ValidateFileWriteAccess(const std::wstring& rawPath, std::wstring& errorMsg) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Path contains embedded NUL";
+        return false;
+    }
+    const bool isPureVirtual =
+        IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath);
+    std::wstring accessPath = rawPath;
+    if (!isPureVirtual && !PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
     ResolvedTarget t;
-    if (!PassBasicPathSafetyChecks(rawPath, t, errorMsg)) return false;
+    if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;
     return AdmitFileWrite(t, rawPath, errorMsg);
 }
 
 bool PathSecurity::ValidateFileRemoveAccess(const std::wstring& rawPath, std::wstring& errorMsg) {
+    if (rawPath.find(L'\0') != std::wstring::npos) {
+        errorMsg = L"Path contains embedded NUL";
+        return false;
+    }
+    const bool isPureVirtual =
+        IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath);
+    std::wstring accessPath = rawPath;
+    if (!isPureVirtual && !PreparePhysicalPath(rawPath, accessPath, errorMsg)) return false;
     ResolvedTarget t;
-    if (!PassBasicPathSafetyChecks(rawPath, t, errorMsg)) return false;
+    if (!PassBasicPathSafetyChecks(accessPath, t, errorMsg)) return false;
     if (ContainsUserFolder(t.path)) {
         errorMsg = L"Remove access denied: path is a user folder or contains one";
         return false;
@@ -230,6 +317,7 @@ bool PathSecurity::ContainsUserFolder(const std::wstring& realPath) const {
 }
 
 std::optional<std::wstring> PathSecurity::GrantablePath(const std::wstring& rawPath) {
+    if (rawPath.find(L'\0') != std::wstring::npos) return std::nullopt;
     if (IsVirtualOrNetworkProtocol(rawPath)) return std::nullopt;
     ResolvedTarget t;
     std::wstring errorMsg;
@@ -268,8 +356,9 @@ bool PathSecurity::IsGranted(HWND host, const std::string& origin, const std::ws
     return std::ranges::any_of(grants_, [&](const PathGrant& grant) {
         if (grant.host != host || grant.origin != origin) return false;
         if (need != GrantNeed::Read && grant.access != GrantAccess::Write) return false;
-        return grant.extent == GrantExtent::Tree ? IsPathPrefixOf(grant.path, *path)
-                                                 : _wcsicmp(grant.path.c_str(), path->c_str()) == 0;
+        return grant.extent == GrantExtent::Tree
+                   ? IsPathPrefixOf(grant.path, *path)
+                   : ::CompareStringOrdinal(grant.path.c_str(), -1, path->c_str(), -1, TRUE) == CSTR_EQUAL;
     });
 }
 
@@ -412,11 +501,15 @@ void PathSecurity::InitializeWhitelist() {
         CoTaskMemFree(publicPath);
     }
 
-    std::wstring exePath(MAX_PATH, L'\0');
-    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath.data(), MAX_PATH);
-    if (exeLen > 0 && exeLen < MAX_PATH) {
-        exePath.resize(exeLen);
-        foobarDir_ = path_canonical::ResolveToCanonicalForm(fs::path(exePath).parent_path().wstring(), systemDrive_);
+    for (DWORD cap = MAX_PATH; cap <= 32768; cap *= 2) {
+        std::wstring exePath(cap, L'\0');
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exePath.data(), cap);
+        if (exeLen == 0) break;
+        if (exeLen < cap) {
+            exePath.resize(exeLen);
+            foobarDir_ = path_canonical::ResolveToCanonicalForm(fs::path(exePath).parent_path().wstring(), systemDrive_);
+            break;
+        }
     }
 }
 
@@ -476,9 +569,14 @@ bool PathSecurity::PassBasicPathSafetyChecks(const std::wstring& rawPath, Resolv
             errorMsg = L"Empty path";
             return false;
         }
+        if (rawPath.find(L'\0') != std::wstring::npos) {
+            errorMsg = L"Path contains embedded NUL";
+            return false;
+        }
         
         // 虚拟/网络协议早期放行: 不涉及本地文件系统，无需路径安全检查
-        if (IsVirtualOrNetworkProtocol(rawPath)) {
+        // file-relative:// resolves to a local path and must not short-circuit safety checks.
+        if (IsVirtualOrNetworkProtocol(rawPath) && !media_read_path::HasFileRelativeScheme(rawPath)) {
             out = {rawPath, TargetKind::Local, L"", rawPath};
             return true;
         }
@@ -489,9 +587,8 @@ bool PathSecurity::PassBasicPathSafetyChecks(const std::wstring& rawPath, Resolv
             return false;
         }
         
-        // 设备路径拦截: \\.\ 和 \\?\ 前缀可绕过盘符/黑名单检查
-        if (path.starts_with(L"\\\\.\\") || path.starts_with(L"\\\\?\\") ||
-            path.starts_with(L"\\\\.\\.") || path.starts_with(L"\\\\?\\.")) {
+        // 设备路径拦截: \\.\, \\?\, NT \??\, and forward/mixed-slash variants (//./, //?/, \\./, \\?/)
+        if (IsDevicePathPrefix(path)) {
             errorMsg = L"Device paths are not allowed";
             return false;
         }
@@ -566,10 +663,14 @@ bool PathSecurity::PassBasicPathSafetyChecks(const std::wstring& rawPath, Resolv
             }
         }
         if (resolved.empty()) {
-            // canonical 解析 + 系统盘 8.3 短名展开, 与名单建表共用同一形态化
-            // 函数: 判定侧 t.path 与名单条目的形态一致性由该函数单点保证,
-            // 逻辑与失败回退语义见其注释。
-            resolved = path_canonical::ResolveToCanonicalForm(path, systemDrive_);
+            // Fail closed on canonicalization errors during request validation (never cache or
+            // accept an unresolved symlink/junction path as valid).
+            auto maybeResolved = path_canonical::TryResolveToCanonicalForm(path, systemDrive_);
+            if (!maybeResolved) {
+                errorMsg = L"Failed to canonicalize path";
+                return false;
+            }
+            resolved = std::move(*maybeResolved);
             if (parentStamp.has_value()) {
                 canonicalCache_.Store(path, resolved, *parentStamp);  // NOLINT(readability-suspicious-call-argument): 实参顺序已按 Store(key, resolvedPath, stamp) 核对
             }
@@ -592,7 +693,12 @@ bool PathSecurity::PassBasicPathSafetyChecks(const std::wstring& rawPath, Resolv
                 out = std::move(second);
                 return true;
             }
-            resolved = path_canonical::ResolveToCanonicalForm(rewritten, systemDrive_);
+            auto secondResolved = path_canonical::TryResolveToCanonicalForm(rewritten, systemDrive_);
+            if (!secondResolved) {
+                errorMsg = L"Failed to canonicalize rewritten loopback path";
+                return false;
+            }
+            resolved = std::move(*secondResolved);
             if (IsUNCPath(resolved)) {
                 errorMsg = L"Path resolution did not converge";
                 return false;
@@ -715,12 +821,19 @@ std::optional<uint64_t> PathSecurity::QueryParentDirectoryStamp(const std::wstri
 }
 
 bool PathSecurity::IsUNCPath(const std::wstring& path) {
-    return path.length() >= 2 && path[0] == L'\\' && path[1] == L'\\';
+    return path.length() >= 2 && (path[0] == L'\\' || path[0] == L'/') && (path[1] == L'\\' || path[1] == L'/');
+}
+
+bool PathSecurity::IsDevicePathPrefix(std::wstring_view path) {
+    const auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    if (path.size() < 4 || !isSep(path[0])) return false;
+    return (isSep(path[1]) && (path[2] == L'.' || path[2] == L'?') && (isSep(path[3]) || path[3] == L'.')) ||
+           (path[1] == L'?' && path[2] == L'?' && isSep(path[3]));
 }
 
 bool PathSecurity::ValidateUNCPath(const std::wstring& path, std::wstring& errorMsg) {
-    // 禁止设备路径
-    if (path.find(L"\\\\.\\") == 0 || path.find(L"\\\\?\\") == 0) {
+    // 禁止设备路径 (including forward/mixed-slash variants)
+    if (IsDevicePathPrefix(path)) {
         errorMsg = L"Device paths not allowed";
         return false;
     }
@@ -730,34 +843,29 @@ bool PathSecurity::ValidateUNCPath(const std::wstring& path, std::wstring& error
 }
 
 bool PathSecurity::IsPathPrefixOf(const std::wstring& prefix, const std::wstring& path) {
-    if (path.size() < prefix.size()) return false;
-    if (_wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) != 0) return false;
+    if (prefix.empty() || path.size() < prefix.size()) return false;
+    if (::CompareStringOrdinal(path.c_str(), static_cast<int>(prefix.size()),
+                               prefix.c_str(), static_cast<int>(prefix.size()), TRUE) != CSTR_EQUAL) {
+        return false;
+    }
     if (path.size() == prefix.size()) return true;
     // 前缀本身以分隔符结尾（如 "C:\Windows\"）时直接视为匹配
     wchar_t lastPrefixChar = prefix.back();
     if (lastPrefixChar == L'\\' || lastPrefixChar == L'/') return true;
-    // 否则下一个字符必须是路径分隔符
+    // 否则下一个字符必须是路径分隔符或 NTFS ADS 分隔符 ':' (e.g. C:\Windows:stream)
     wchar_t next = path[prefix.size()];
-    return next == L'\\' || next == L'/';
+    return next == L'\\' || next == L'/' || next == L':';
 }
 
 bool PathSecurity::IsInBlacklist(const std::wstring& path) {
-    std::wstring lowerPath = path;
-    std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), ::towlower);
-
     for (const auto& exempt : blacklistExempt_) {
-        std::wstring lowerExempt = exempt;
-        std::transform(lowerExempt.begin(), lowerExempt.end(), lowerExempt.begin(), ::towlower);
-        if (IsPathPrefixOf(lowerExempt, lowerPath)) {
+        if (IsPathPrefixOf(exempt, path)) {
             return false;
         }
     }
 
     for (const auto& blocked : blacklist_) {
-        std::wstring lowerBlocked = blocked;
-        std::transform(lowerBlocked.begin(), lowerBlocked.end(), lowerBlocked.begin(), ::towlower);
-        
-        if (IsPathPrefixOf(lowerBlocked, lowerPath)) {
+        if (IsPathPrefixOf(blocked, path)) {
             return true;
         }
     }
@@ -765,14 +873,8 @@ bool PathSecurity::IsInBlacklist(const std::wstring& path) {
 }
 
 bool PathSecurity::IsInWhitelist(const std::wstring& path) {
-    std::wstring lowerPath = path;
-    std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), ::towlower);
-    
     for (const auto& allowed : whitelist_) {
-        std::wstring lowerAllowed = allowed;
-        std::transform(lowerAllowed.begin(), lowerAllowed.end(), lowerAllowed.begin(), ::towlower);
-        
-        if (IsPathPrefixOf(lowerAllowed, lowerPath)) {
+        if (IsPathPrefixOf(allowed, path)) {
             return true;
         }
     }
@@ -780,13 +882,8 @@ bool PathSecurity::IsInWhitelist(const std::wstring& path) {
 }
 
 bool PathSecurity::IsInWriteWhitelist(const std::wstring& realPath) {
-    std::wstring lowerPath = realPath;
-    std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), ::towlower);
-    
     for (const auto& allowed : writeAllowedDirs_) {
-        std::wstring lowerAllowed = allowed;
-        std::transform(lowerAllowed.begin(), lowerAllowed.end(), lowerAllowed.begin(), ::towlower);
-        if (IsPathPrefixOf(lowerAllowed, lowerPath)) {
+        if (IsPathPrefixOf(allowed, realPath)) {
             return true;
         }
     }
@@ -921,6 +1018,21 @@ bool PathSecurity::ApplyReadRules(const ResolvedTarget& t, std::wstring& errorMs
     return false;
 }
 
+bool PathSecurity::ApplyMediaReadRules(const ResolvedTarget& t, std::wstring& errorMsg) {
+    if (t.kind == TargetKind::RemoteShare) {
+        return ValidateUNCPath(t.path, errorMsg);
+    }
+    if (t.path.length() < 2 || t.path[1] != L':') {
+        errorMsg = L"Invalid path format";
+        return false;
+    }
+    if (IsInBlacklist(t.path)) {
+        errorMsg = L"Access denied: protected system path";
+        return false;
+    }
+    return true;
+}
+
 bool PathSecurity::IsInTrustedMediaRoots(const std::wstring& path) {
     try {
         std::string utf8 = pfc::stringcvt::string_utf8_from_wide(path.c_str()).get_ptr();
@@ -1005,6 +1117,10 @@ bool ValidatePath(const std::wstring& path, std::wstring& errorMsg) {
 
 bool ValidateWritePath(const std::wstring& path, std::wstring& errorMsg) {
     return PathSecurity::Instance().ValidateWritePath(path, errorMsg);
+}
+
+bool ValidateFileReadAccess(const std::wstring& path, std::wstring& errorMsg) {
+    return PathSecurity::Instance().ValidateFileReadAccess(path, errorMsg);
 }
 
 bool ValidateMediaAccess(const std::wstring& path, std::wstring& errorMsg) {

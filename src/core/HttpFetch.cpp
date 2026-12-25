@@ -556,8 +556,13 @@ void SetHopOptions(HINTERNET request, const Request& options, bool https, const 
         WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &receive, sizeof receive);
     }
     for (const Header& header : headers) {
-        const auto hasLineBreak = [](const std::string& s) { return s.find_first_of("\r\n") != std::string::npos; };
-        if (hasLineBreak(header.name) || hasLineBreak(header.value)) continue;
+        const auto hasControl = [](const std::string& s) {
+            return s.find_first_of("\r\n\0", 0, 3) != std::string::npos;
+        };
+        if (header.name.empty() || header.name.find(':') != std::string::npos ||
+            hasControl(header.name) || hasControl(header.value)) {
+            continue;
+        }
         const std::wstring line = Widen(header.name) + L": " + Widen(header.value);
         WinHttpAddRequestHeaders(request, line.c_str(), static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
     }

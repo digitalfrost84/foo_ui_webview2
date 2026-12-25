@@ -20,6 +20,8 @@ struct DocumentOwner {
 struct FileIdentity {
     std::uint64_t size = 0;  // 字节数。
     std::uint64_t mtime = 0;  // Windows FILETIME 原值，仅用于相等比较，不是 Unix 时间。
+    std::uint32_t volumeSerial = 0;  // NTFS volume serial number.
+    std::uint64_t fileIndex = 0;     // NTFS 64-bit file index.
     bool operator==(const FileIdentity&) const = default;
 };
 

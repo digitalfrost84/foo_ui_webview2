@@ -1,19 +1,31 @@
 ﻿#include "pch.h"
 #include "media/MediaFile.h"
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace media {
 namespace {
 
+void PinMediaModule() noexcept {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&PinMediaModule), &module);
+}
+
 class IoQueue {
 public:
     struct Task { std::function<void()> run; std::function<void()> cancelled; };
-    explicit IoQueue(unsigned threads) {
+    explicit IoQueue(unsigned threads) : state_(std::make_shared<State>()) {
         try {
-            for (unsigned i = 0; i < threads; ++i) threads_.emplace_back([this] { Run(); });
+            for (unsigned i = 0; i < threads; ++i) {
+                auto state = state_;
+                threads_.emplace_back([state = std::move(state)] { Run(state); });
+            }
         } catch (...) {
             Stop();
             throw;
@@ -21,62 +33,90 @@ public:
     }
     ~IoQueue() { Stop(); }
     bool Enqueue(Task task) {
-        std::lock_guard lock(mutex_);
-        if (stopping_ || tasks_.size() >= 32) return false;
-        tasks_.push_back(std::move(task));
-        wake_.notify_one();
+        std::lock_guard lock(state_->mutex);
+        if (state_->stopping || state_->tasks.size() >= 32) return false;
+        state_->tasks.push_back(std::move(task));
+        state_->wake.notify_one();
         return true;
     }
     void Stop() {
-        // 主线程先接管尚未开始的任务，运行中的任务通过 ioStopping 和同步 IO 取消退出。
+        // Swap out pending tasks and thread handles under lock so reentrant Stop() calls
+        // during task.cancelled() cannot double-join threads_.
         std::deque<Task> abandoned;
+        std::vector<std::thread> toJoin;
         {
-            std::lock_guard lock(mutex_);
-            stopping_ = true;
+            std::lock_guard lock(state_->mutex);
+            state_->stopping = true;
             detail::ioStopping.store(true, std::memory_order_release);
-            abandoned.swap(tasks_);
+            abandoned.swap(state_->tasks);
+            toJoin.swap(threads_);
         }
+        // Wake workers immediately before running callbacks on the main thread.
+        state_->wake.notify_all();
         for (auto& task : abandoned) if (task.cancelled) {
             try { task.cancelled(); } catch (...) {
                 // 单个取消通知失败不能跳过其余任务和线程的退出清理。
             }
         }
-        wake_.notify_all();
-        for (auto& thread : threads_) {
+        // Bound shutdown wait so a hung SMB/kernel driver ignoring CancelSynchronousIo
+        // cannot freeze foobar2000 exit indefinitely. Workers hold shared_ptr<State> and
+        // pin the DLL if detached so late unblocking never touches freed memory or unmapped code.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        bool pinned = false;
+        for (auto& thread : toJoin) {
             if (!thread.joinable()) continue;
-            // 取消请求由驱动处理，不能把此循环的轮询间隔当作退出时间上限。
-            while (WaitForSingleObject(thread.native_handle(), 20) == WAIT_TIMEOUT)
+            bool finished = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (WaitForSingleObject(thread.native_handle(), 20) == WAIT_OBJECT_0) {
+                    finished = true;
+                    break;
+                }
                 CancelSynchronousIo(thread.native_handle());
-            thread.join();
+            }
+            if (finished) {
+                thread.join();
+            } else {
+                if (!pinned) {
+                    PinMediaModule();
+                    pinned = true;
+                }
+                thread.detach();
+            }
         }
     }
 
 private:
-    void Run() {
+    struct State {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::deque<Task> tasks;
+        bool stopping = false;
+    };
+
+    static void Run(const std::shared_ptr<State>& state) {
         for (;;) {
             Task task;
             {
-                std::unique_lock lock(mutex_);
-                wake_.wait(lock, [this] { return stopping_ || !tasks_.empty(); });
-                if (stopping_) return;
-                task = std::move(tasks_.front());
-                tasks_.pop_front();
+                std::unique_lock lock(state->mutex);
+                state->wake.wait(lock, [&state] { return state->stopping || !state->tasks.empty(); });
+                if (state->stopping) return;
+                task = std::move(state->tasks.front());
+                state->tasks.pop_front();
             }
             try { task.run(); }
             catch (...) {
                 // 失败通知投递时也可能分配失败；cancelled 可能操作 COM，不能改在 worker 执行。
-                try { if (task.cancelled) fb2k::inMainThread(std::move(task.cancelled)); }
-                catch (...) {
-                    // 无法投递时保留主线程清理责任，不能在 worker 上释放 COM 请求。
+                if (!detail::ioStopping.load(std::memory_order_acquire)) {
+                    try { if (task.cancelled) fb2k::inMainThread(std::move(task.cancelled)); }
+                    catch (...) {
+                        // 无法投递时保留主线程清理责任，不能在 worker 上释放 COM 请求。
+                    }
                 }
             }
         }
     }
-    std::mutex mutex_;
-    std::condition_variable wake_;
-    std::deque<Task> tasks_;
+    std::shared_ptr<State> state_;
     std::vector<std::thread> threads_;
-    bool stopping_ = false;
 };
 
 std::unique_ptr<IoQueue>& Queue() { static std::unique_ptr<IoQueue> queue; return queue; }

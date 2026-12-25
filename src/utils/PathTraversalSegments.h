@@ -72,6 +72,10 @@ inline bool IsPlainFilename(std::string_view name) {
     return name.find_first_of("\\/:") == std::string_view::npos && !IsTraversalSegment(name);
 }
 
+inline bool IsPlainFilename(std::wstring_view name) {
+    return name.find_first_of(L"\\/:") == std::wstring_view::npos && !IsTraversalSegment(name);
+}
+
 // 整条拼写中是否存在相对分量段。
 inline bool ContainsTraversalSegment(std::wstring_view path) {
     size_t segmentStart = 0;

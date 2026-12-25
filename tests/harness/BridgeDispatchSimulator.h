@@ -114,8 +114,12 @@ public:
             // Extract id (number or string)
             std::string id;
             if (msg.contains("id")) {
-                if (msg["id"].is_number()) {
-                    id = std::to_string(msg["id"].get<int>());
+                if (msg["id"].is_number_unsigned()) {
+                    id = std::to_string(msg["id"].get<uint64_t>());
+                } else if (msg["id"].is_number_integer()) {
+                    id = std::to_string(msg["id"].get<int64_t>());
+                } else if (msg["id"].is_number()) {
+                    id = msg["id"].dump();
                 } else if (msg["id"].is_string()) {
                     id = msg["id"].get<std::string>();
                 }
@@ -138,8 +142,10 @@ public:
             if (it == handlers_.end()) {
                 auto deferredIt = deferredHandlers_.find(method);
                 if (deferredIt == deferredHandlers_.end()) {
-                    SendError(id, -32601, "Method not found: " + method,
-                              "METHOD_NOT_FOUND", method);
+                    if (!id.empty()) {
+                        SendError(id, -32601, "Method not found: " + method,
+                                  "METHOD_NOT_FOUND", method);
+                    }
                     return;
                 }
                 DispatchDeferredApiCall(id, method, deferredIt->second, params);
@@ -192,13 +198,10 @@ public:
 
     void SendError(const std::string& id, int /*numericCode*/, const std::string& message,
                    const char* errorCode = "", const std::string& method = "") {
+        (void)method;
         json response;
         response["type"] = "response";
-        try {
-            response["id"] = std::stoi(id);
-        } catch (...) {
-            response["id"] = id;
-        }
+        response["id"] = NormalizeResponseId(id);
         response["error"] = message;
         if (errorCode && errorCode[0] != '\0') {
             response["code"] = errorCode;
@@ -285,7 +288,7 @@ private:
     // 原样保留。两条响应通道共用，二态写错即页面侧 _callbacks Map miss。
     static json NormalizeResponseId(const std::string& id) {
         try {
-            return json(std::stoi(id));
+            return json(std::stoll(id));
         } catch (...) {
             return json(id);
         }

@@ -152,6 +152,26 @@ TEST_F(BridgeDispatchTest, NoId_NoMethod_NoResponse) {
     EXPECT_EQ(bridge.GetMessageCount(), 0u);
 }
 
+TEST_F(BridgeDispatchTest, NoId_UnknownMethod_NoResponse) {
+    json msg = {{"method", "nonexistent.notification"}, {"params", json::object()}};
+    bridge.HandleMessage(msg.dump());
+    EXPECT_EQ(bridge.GetMessageCount(), 0u);
+}
+
+TEST_F(BridgeDispatchTest, JsSafeInt64Id_PreservedLosslesslyInResponseAndError) {
+    constexpr int64_t kLargeId = 1766680000123LL;  // > INT32_MAX (e.g. Date.now())
+    json req = {{"id", kLargeId}, {"method", "test.echo"}, {"params", {{"ok", 1}}}};
+    bridge.HandleMessage(req.dump());
+    ASSERT_EQ(bridge.GetMessageCount(), 1u);
+    EXPECT_EQ(bridge.LastMessage()["id"].get<int64_t>(), kLargeId);
+
+    json errReq = {{"id", kLargeId + 1}, {"method", "nonexistent.method"}};
+    bridge.HandleMessage(errReq.dump());
+    ASSERT_EQ(bridge.GetMessageCount(), 2u);
+    EXPECT_EQ(bridge.LastMessage()["id"].get<int64_t>(), kLargeId + 1);
+    EXPECT_EQ(bridge.LastMessage()["code"], "METHOD_NOT_FOUND");
+}
+
 // ============================================
 // Error handling
 // ============================================

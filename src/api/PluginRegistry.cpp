@@ -54,17 +54,57 @@ namespace {
 // ============================================
 
 const std::unordered_set<std::string> PluginRegistry::RESERVED_NAMESPACES = {
-    "playback",
-    "playlist",
-    "library",
+    "api",
+    "app",
     "artwork",
-    "config",
-    "window",
-    "ui",
-    "test",
-    "system",      // 预留
+    "audio",
     "bridge",      // 预留
-    "internal"     // 预留
+    "clipboard",
+    "config",
+    "console",
+    "credential",
+    "cursor",
+    "dialog",
+    "discovery",
+    "dnd",
+    "dsp",
+    "event",
+    "file",
+    "http",
+    "internal",    // 预留
+    "jitqueue",
+    "jitsession",
+    "keyboard",
+    "library",
+    "log",
+    "lyrics",
+    "media",
+    "menu",
+    "metadb",
+    "metadata",
+    "misc",
+    "onboarding",
+    "output",
+    "panel",
+    "playback",
+    "playcount",
+    "playlist",
+    "plugin",
+    "port",
+    "queue",
+    "rating",
+    "replaygain",
+    "selection",
+    "shell",
+    "state",
+    "system",      // 预留
+    "taskbar",
+    "test",
+    "titleformat",
+    "tray",
+    "ui",
+    "webview",
+    "window"
 };
 
 // ============================================
@@ -92,19 +132,24 @@ bool PluginRegistry::RegisterPlugin(
     const std::string& author,
     const std::string& description
 ) {
+    if (pluginNamespace.empty()) {
+        console::printf("[PluginRegistry] Error: Namespace cannot be empty");
+        return false;
+    }
+
+    // 验证命名空间格式（只允许小写字母、数字、下划线）
+    for (char c : pluginNamespace) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9') || uc == '_')) {
+            console::printf("[PluginRegistry] Error: Invalid namespace format '%s'", pluginNamespace.c_str());
+            return false;
+        }
+    }
+
     // 检查是否为保留命名空间
     if (RESERVED_NAMESPACES.count(pluginNamespace)) {
         console::printf("[PluginRegistry] Error: Namespace '%s' is reserved", pluginNamespace.c_str());
         return false;
-    }
-    
-    // 验证命名空间格式（只允许小写字母、数字、下划线）
-    // unsigned char 转型：外部插件传入非 ASCII 字节时 isalnum(负值) 是 UB（Debug CRT 断言）
-    for (char c : pluginNamespace) {
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
-            console::printf("[PluginRegistry] Error: Invalid namespace format '%s'", pluginNamespace.c_str());
-            return false;
-        }
     }
     
     std::lock_guard lock(mutex_);
@@ -203,6 +248,19 @@ bool PluginRegistry::RegisterExternalApi(
     const std::string& description,
     const std::string& version
 ) {
+    if (methodName.empty() || !handler) {
+        console::printf("[PluginRegistry] Error: Invalid methodName or null handler for '%s'", pluginNamespace.c_str());
+        return false;
+    }
+    for (char c : methodName) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+              (uc >= '0' && uc <= '9') || uc == '_')) {
+            console::printf("[PluginRegistry] Error: Invalid methodName format '%s'", methodName.c_str());
+            return false;
+        }
+    }
+
     std::lock_guard lock(mutex_);
     
     // 检查插件是否已注册
@@ -247,19 +305,23 @@ bool PluginRegistry::RegisterExternalApi(
         apis.push_back(fullName);
     }
     
-    // 注册到 BridgeCore（桥接转发）
+    // 注册到 BridgeCore（桥接转发）: copy handler under lock and invoke outside mutex_ to avoid reentrancy deadlocks.
     BridgeCore::GetInstance().RegisterUndeclaredApi(fullName, [this, fullName](const json& params) -> json {
-        std::lock_guard innerLock(mutex_);
-        
-        auto it = externalHandlers_.find(fullName);
-        if (it != externalHandlers_.end()) {
+        ExternalApiHandler handlerCopy;
+        {
+            std::lock_guard innerLock(mutex_);
+            auto it = externalHandlers_.find(fullName);
+            if (it != externalHandlers_.end()) {
+                handlerCopy = it->second;
+            }
+        }
+        if (handlerCopy) {
             try {
-                return it->second(params);
+                return handlerCopy(params);
             } catch (const std::exception& e) {
                 throw std::runtime_error(std::string("External API error: ") + e.what());
             }
         }
-        
         throw std::runtime_error("External API not found: " + fullName);
     });
     
@@ -413,15 +475,15 @@ std::vector<ApiInfo> PluginRegistry::SearchApis(const std::string& query) const 
     auto allApis = ListAvailableApis(true, true);
     
     std::vector<ApiInfo> result;
-    std::string lowerQuery = query;
-    std::transform(lowerQuery.begin(), lowerQuery.end(), lowerQuery.begin(), ::tolower);
+    const auto lowerAscii = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    const std::string lowerQuery = lowerAscii(query);
     
     for (const auto& info : allApis) {
-        std::string lowerName = info.fullName;
-        std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(), ::tolower);
-        
-        std::string lowerDesc = info.description;
-        std::transform(lowerDesc.begin(), lowerDesc.end(), lowerDesc.begin(), ::tolower);
+        const std::string lowerName = lowerAscii(info.fullName);
+        const std::string lowerDesc = lowerAscii(info.description);
         
         if (lowerName.find(lowerQuery) != std::string::npos ||
             lowerDesc.find(lowerQuery) != std::string::npos) {

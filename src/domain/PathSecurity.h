@@ -17,6 +17,7 @@
 // ============================================
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <filesystem>
@@ -66,6 +67,10 @@ public:
     // 验证写入路径 (比读取更严格)
     bool ValidateWritePath(const std::wstring& rawPath, std::wstring& errorMsg);
     
+    // 验证通用文件只读访问 (file.read / list / exists / getInfo / copy 与 http.fetch 的 bodyFile):
+    // 系统盘遵循读白名单 (ApplyReadRules), 未命中时回退至媒体库监视目录与库/播放列表成员上下文信任。
+    bool ValidateFileReadAccess(const std::wstring& rawPath, std::wstring& errorMsg);
+
     // 验证媒体访问 (上下文信任)
     //
     // 基础检查失败即拒绝，不再查询监视目录或成员性。读取规则未放行时，仍可按
@@ -192,11 +197,16 @@ private:
     // 辅助函数
     // ========================================
     
+    // 预处理便携路径与归档外壳 (含 file-relative:// 主线程原生解析; 非主线程遇到便携路径 fail-closed)
+    bool PreparePhysicalPath(const std::wstring& rawPath, std::wstring& accessPath, std::wstring& errorMsg);
+
     // 基础路径安全检查 (从 ValidatePath 提取的公共逻辑)
     // 负责: 空路径检查、虚拟协议放行、协议预处理、遍历攻击检测、映射盘改写、
     //       UNC 分类与回环还原、符号链接解析, 产出 ResolvedTarget 供调用方分流
     // 不负责: 黑白名单、系统盘策略、上下文信任 — 这些由调用者自行决定
     bool PassBasicPathSafetyChecks(const std::wstring& rawPath, ResolvedTarget& out, std::wstring& errorMsg);
+
+    static bool IsDevicePathPrefix(std::wstring_view path);
     
     // UNC 分类与回环改写。Remote → out 直接就绪 (RemoteShare)；Loopback → path
     // 被改写成本地形态, 调用方继续走本地解析; LoopbackUnresolved → false。
@@ -337,6 +347,9 @@ private:
     // Read 规则: 真远程放行; 本地按盘符 -> 黑名单 -> 白名单。三条链共用。
     bool ApplyReadRules(const ResolvedTarget& t, std::wstring& errorMsg);
 
+    // MediaRead 规则: 真远程放行; 本地按盘符 -> 黑名单放行, 允许系统盘非受保护目录的媒体读取/拖放。
+    bool ApplyMediaReadRules(const ResolvedTarget& t, std::wstring& errorMsg);
+
     // MediaRead 在 Read 规则之后的媒体上下文回退。只在主线程调用; 未放行时
     // errorMsg 保留调用方传入的 Read 拒因
     bool AdmitByMediaContext(const ResolvedTarget& t, const std::wstring& rawPath, std::wstring& errorMsg);
@@ -384,6 +397,8 @@ bool IsPathSafe(const std::wstring& path);
 bool ValidatePath(const std::wstring& path, std::wstring& errorMsg);
 
 bool ValidateWritePath(const std::wstring& path, std::wstring& errorMsg);
+
+bool ValidateFileReadAccess(const std::wstring& path, std::wstring& errorMsg);
 
 bool ValidateMediaAccess(const std::wstring& path, std::wstring& errorMsg);
 

@@ -12,6 +12,17 @@ struct Result {
     const char* error = nullptr;
 };
 
+inline bool HasFileRelativeScheme(std::wstring_view path) {
+    constexpr std::wstring_view kPrefix = L"file-relative://";
+    if (path.size() < kPrefix.size()) return false;
+    for (size_t i = 0; i < kPrefix.size(); ++i) {
+        wchar_t c = path[i];
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c != kPrefix[i]) return false;
+    }
+    return true;
+}
+
 inline bool HasTraversal(std::string_view path) {
     size_t start = 0;
     for (size_t end = 0; end <= path.size(); ++end) {

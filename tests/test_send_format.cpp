@@ -90,7 +90,7 @@ TEST_F(SendFormatTest, Raw_StringIdIsJsonEscaped) {
 TEST_F(SendFormatTest, Raw_OddIdFormsMatchSendResponse) {
     // stoi 的前缀语义是既有 wire 行为，两条通道必须同口径：
     // "007" -> 7（前导零丢弃）、"12abc" -> 12（尾部垃圾丢弃）、"" -> 字符串 ""
-    for (const char* id : {"1", "42", "007", "12abc", "abc-def", "", "0", "-5"}) {
+    for (const char* id : {"1", "42", "007", "12abc", "abc-def", "", "0", "-5", "1766680000123"}) {
         bridge.ClearMessages();
         const json result = {{"ok", true}};
         bridge.SendResponse(id, result);

@@ -74,8 +74,16 @@ FileIdentity MediaFile::Identity() const {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(handle_->value.get(), &info)) throw FileError("stat", GetLastError());
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) throw FileError("directory", ERROR_DIRECTORY);
+    const std::uint64_t rawIndex = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    DWORD volumeFlags = 0;
+    const bool persistentId =
+        GetVolumeInformationByHandleW(handle_->value.get(), nullptr, 0, nullptr, nullptr, &volumeFlags, nullptr, 0) &&
+        (volumeFlags & FILE_SUPPORTS_OPEN_BY_FILE_ID) != 0 &&
+        rawIndex != 0 && rawIndex != (std::numeric_limits<std::uint64_t>::max)();
     return {(static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
-            (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime};
+            (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime,
+            persistentId ? info.dwVolumeSerialNumber : 0u,
+            persistentId ? rawIndex : 0ull};
 }
 
 std::wstring MediaFile::FinalPath() const {

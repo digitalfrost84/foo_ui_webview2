@@ -12,6 +12,7 @@
 #include "api/CallerContext.h"
 #include "api/ErrorEnvelope.h"
 #include "api/EventEmit.h"
+#include "api/LyricsFilePolicy.h"
 #include "api/MediaReadQueue.h"
 #include "api/TypedApi.h"
 #include "api/generated/FileSchema.h"
@@ -109,6 +110,14 @@ namespace {
                 return api::Fail("Path is not a file", ApiErrorCode::INVALID_PATH);
             }
 
+            // Cap single-shot in-memory reads to prevent OOM from multi-GiB files.
+            constexpr std::uintmax_t kMaxFileReadBytes = 64ull * 1024ull * 1024ull;
+            std::error_code sizeEc;
+            const auto preSize = fs::file_size(path, sizeEc);
+            if (!sizeEc && preSize > kMaxFileReadBytes) {
+                return api::Fail("File exceeds maximum read size (64 MiB)", ApiErrorCode::INVALID_PARAMS);
+            }
+
             // Read file
             std::ifstream file;
             _doserrno = 0;
@@ -122,16 +131,26 @@ namespace {
                 return OpenFailure("Failed to open file", _doserrno);
             }
 
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            std::string content = buffer.str();
+            std::string content;
+            if (!sizeEc) content.reserve(static_cast<size_t>(preSize));
+            char chunk[16384];
+            while (file.read(chunk, sizeof(chunk)) || file.gcount() > 0) {
+                const auto got = static_cast<size_t>(file.gcount());
+                if (content.size() + got > kMaxFileReadBytes) {
+                    file.close();
+                    return api::Fail("File exceeds maximum read size (64 MiB)", ApiErrorCode::INVALID_PARAMS);
+                }
+                content.append(chunk, got);
+                if (file.eof()) break;
+            }
+            if (file.bad()) {
+                file.close();
+                return api::Fail("Failed to read file", ApiErrorCode::OPERATION_FAILED);
+            }
             file.close();
-            
-            // Get file size
-            auto fileSize = fs::file_size(path);
 
             fileapi::ReadResult result;
-            result.size = static_cast<std::int64_t>(fileSize);
+            result.size = static_cast<std::int64_t>(!sizeEc ? preSize : content.size());
             
             if (encoding == "binary") {
                 // Return base64 encoded for binary
@@ -221,10 +240,12 @@ namespace {
         }
         
         if (i) {
+            for (int j = 0; j < i; j++) {
+                const auto pos = base64_chars.find(char_array_4[j]);
+                char_array_4[j] = pos == std::string::npos ? 0 : static_cast<unsigned char>(pos);
+            }
             for (int j = i; j < 4; j++)
                 char_array_4[j] = 0;
-            for (int j = 0; j < 4; j++)
-                char_array_4[j] = static_cast<unsigned char>(base64_chars.find(char_array_4[j]));
             char_array_3[0] = (char_array_4[0] << 2) + ((char_array_4[1] & 0x30) >> 4);
             char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
             for (int j = 0; j < i - 1; j++)
@@ -544,7 +565,7 @@ namespace {
                 return api::Fail("Source does not exist", ApiErrorCode::NOT_FOUND);
             }
 
-            auto copyOptions = fs::copy_options::recursive;
+            auto copyOptions = fs::copy_options::recursive | fs::copy_options::skip_symlinks;
             if (p.overwrite) {
                 copyOptions |= fs::copy_options::overwrite_existing;
             } else {
@@ -607,8 +628,17 @@ namespace {
     //==========================================================================
     api::Result<fileapi::RenameResult> FileRename(const fileapi::RenameParams& p, const CallerContext& caller) {
         const std::string& newName = p.newName;
+        const std::wstring wideNewName = Utf8ToWide(newName);
 
-        if (!path_traversal::IsPlainFilename(newName)) {
+        // Reject separators, drive-relative prefixes (e.g. "C:evil.txt"), ADS (":"),
+        // traversal segments ("."/".."), trailing dots/spaces, control/wildcard chars,
+        // embedded NULs, and Windows reserved device names (incl. CONIN$/CONOUT$ & COM¹..³).
+        if (newName.find('\0') != std::string::npos ||
+            wideNewName.empty() ||
+            wideNewName.find(L'\0') != std::wstring::npos ||
+            !path_traversal::IsPlainFilename(newName) ||
+            !path_traversal::IsPlainFilename(wideNewName) ||
+            !lyrics_file_policy::IsValidFilename(wideNewName)) {
             return api::Fail("newName must be a single name without '/', '\\' or ':', "
                              "and not made up of periods and spaces only",
                              ApiErrorCode::INVALID_PARAMS);
@@ -623,7 +653,7 @@ namespace {
             }
 
             fs::path src(srcPath);
-            fs::path dest = src.parent_path() / Utf8ToWide(newName);
+            fs::path dest = src.parent_path() / wideNewName;
             if (auto tooLong = PathTooLong(dest)) return std::move(*tooLong);
 
             // 桥接层只校验了 path，新位置要单独校验：按库成员身份放行的文件改名后不再是成员，
@@ -786,6 +816,8 @@ namespace {
         std::vector<FileOpItem> items;
         bool overwrite = false;
         bool moveToTrash = true;
+        HWND callerHwnd = nullptr;
+        std::string callerOrigin;
         json callerSeed = json::object();
     };
 
@@ -1044,9 +1076,28 @@ namespace {
         return (ec && ReasonFromErrorCode(ec) == kReasonPathTooLong) ? kReasonPathTooLong : nullptr;
     }
 
+    bool IsSymlinkOrNameSurrogate(const fs::path& p) {
+        std::error_code ec;
+        if (fs::is_symlink(fs::symlink_status(p, ec))) return true;
+        const DWORD attrs = ::GetFileAttributesW(p.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            return false;
+        }
+        HANDLE h = ::CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return true;
+        FILE_ATTRIBUTE_TAG_INFO tagInfo{};
+        const BOOL ok = ::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo));
+        ::CloseHandle(h);
+        return !ok || IsReparseTagNameSurrogate(tagInfo.ReparseTag) != 0;
+    }
+
     // 复制一个文件。返回该条的 reason, nullptr 表示成功。
     const char* CopyOneFile(const std::wstring& from, const std::wstring& to,
-                            bool overwrite, FileOpAbortToken& token) {
+                            bool overwrite, FileOpAbortToken& token, bool skipSymlinks = false) {
+        if (skipSymlinks && IsSymlinkOrNameSurrogate(from)) return nullptr;
         if (const char* reason = PathLengthReason(from)) return reason;
         if (const char* reason = PathLengthReason(to)) return reason;
         const DWORD flags = overwrite ? 0u : static_cast<DWORD>(COPY_FILE_FAIL_IF_EXISTS);
@@ -1094,6 +1145,17 @@ namespace {
                 if (token.is_aborting()) {
                     return kReasonCancelled;
                 }
+                std::error_code symEc;
+                const auto symStatus = entry.symlink_status(symEc);
+                if (symEc) {
+                    if (!firstFailure) firstFailure = ReasonFromErrorCode(symEc);
+                    continue;
+                }
+                // Match synchronous FileCopy (skip_symlinks): never dereference inner file
+                // symlinks or name-surrogate reparse points outside the validated source tree.
+                if (fs::is_symlink(symStatus) || IsSymlinkOrNameSurrogate(entry.path())) {
+                    continue;
+                }
                 const fs::path target = fs::path(to) / entry.path().lexically_relative(from);
                 if (entry.is_directory(ec)) {
                     fs::create_directories(target, ec);
@@ -1103,7 +1165,7 @@ namespace {
                     continue;
                 }
                 const char* reason =
-                    CopyOneFile(entry.path().wstring(), target.wstring(), overwrite, token);
+                    CopyOneFile(entry.path().wstring(), target.wstring(), overwrite, token, /*skipSymlinks=*/true);
                 if (reason == kReasonCancelled) {
                     return kReasonCancelled;
                 }
@@ -1119,12 +1181,20 @@ namespace {
         }
     }
 
-    FileOpItemResult RunCopyItem(const FileOpItem& item, bool overwrite,
-                                 FileOpAbortToken& token) {
+    FileOpItemResult RunCopyItem(const FileOpRequest& request, const FileOpItem& item,
+                                 bool overwrite, FileOpAbortToken& token) {
         FileOpItemResult out{item.sourceEcho, item.destEcho};
         std::error_code ec;
         if (!fs::exists(item.source, ec)) {
             ApplyReason(out, kReasonNotFound);
+            return out;
+        }
+        std::wstring symlinkErr;
+        if (IsSymlinkOrNameSurrogate(item.source) &&
+            !PathSecurity::Instance().ValidateFileReadAccess(item.source, symlinkErr) &&
+            !PathSecurity::Instance().IsGranted(request.callerHwnd, request.callerOrigin,
+                                                item.source, PathSecurity::GrantNeed::Read)) {
+            ApplyReason(out, kReasonPermission);
             return out;
         }
         if (fs::is_directory(item.source, ec)) {
@@ -1404,7 +1474,7 @@ namespace {
             return out;
         }
         switch (request.kind) {
-            case FileOpKind::Copy:   return RunCopyItem(item, request.overwrite, token);
+            case FileOpKind::Copy:   return RunCopyItem(request, item, request.overwrite, token);
             case FileOpKind::Move:   return RunMoveItem(item, request.overwrite, token);
             case FileOpKind::Delete: return RunDeletePermanent(item);
         }
@@ -1605,6 +1675,9 @@ namespace {
     DispatchResult DispatchFileOp(FileOpKind kind, const CallerContext& caller,
                                   std::vector<FileOpItem> items, bool overwrite,
                                   bool moveToTrash) {
+        if (FileOpShuttingDown()) {
+            return api::Fail("host is shutting down", ApiErrorCode::OPERATION_FAILED);
+        }
         // 页面可以无限次调这三个方法, 没有闸门就是"一次点击起一条线程"。
         if (GetFileOpRegistry().Size() >= kMaxConcurrentFileOps) {
             return api::Fail("too many concurrent file operations", ApiErrorCode::OPERATION_FAILED);
@@ -1615,6 +1688,8 @@ namespace {
             request.items = std::move(items);
             request.overwrite = overwrite;
             request.moveToTrash = moveToTrash;
+            request.callerHwnd = caller.callerHwnd;
+            request.callerOrigin = caller.origin;
             // 事件路由上下文在主线程取, 但只把 hwnd 的值带过去: CallerContext 持的
             // 是裸 BridgeCore*, 面板销毁后跨线程持有会悬垂, 所以不把 caller 存进
             // 线程, 发射前在主线程用这份 seed 重新 FromParams (同 MetadataApi.cpp
